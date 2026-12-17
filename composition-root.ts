@@ -473,6 +473,8 @@ export interface Gateway {
   routeGraphs: RouteGraphRegistry;
   /** 路由遥测聚合中心（5h 滑窗 / 余额 / 积分 / 闲时）。 */
   routingTelemetry: RoutingTelemetryHub;
+  startTelemetryPolling(intervalMs?: number): void;
+  stopTelemetryPolling(): void;
   /** 优雅退出：冲刷 usage 队列 + dispose 插件。 */
   shutdown(): Promise<void>;
 }
@@ -1248,7 +1250,16 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
       },
     });
 
-  const telemetryRefresher = async (targetProvider?: string): Promise<void> => {
+  const activeProbes = new Set<Set<string>>();
+  const refreshProviders = async (invalidated: Set<string>, targetProvider?: string, polling = false): Promise<void> => {
+    const shouldProbe = (id: string) => !invalidated.has(id) && (polling
+      ? providerRuntime.get(id)?.enabled === true && !providerRuntime.isUnavailable(id)
+      : targetProvider === undefined || targetProvider === id);
+    const writer: Pick<RoutingTelemetryHub, 'updateBalance' | 'updateCredits' | 'updateSubscriptionQuota'> = {
+      updateBalance(id, data) { if (!invalidated.has(id)) routingTelemetry.updateBalance(id, data); },
+      updateCredits(id, data) { if (!invalidated.has(id)) routingTelemetry.updateCredits(id, data); },
+      updateSubscriptionQuota(id, data) { if (!invalidated.has(id)) routingTelemetry.updateSubscriptionQuota(id, data); },
+    };
     const asRecord = (v: unknown): Record<string, unknown> | undefined =>
       typeof v === 'object' && v !== null && !Array.isArray(v)
         ? (v as Record<string, unknown>)
@@ -1312,13 +1323,13 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
       }
     }
     for (const [providerId, target] of deepseekTargets.entries()) {
-      if (targetProvider !== undefined && targetProvider !== providerId) continue;
+      if (!shouldProbe(providerId)) continue;
       try {
         if (providerId === 'deepseek' && target.accessPath === 'deepseek.openai-chat') {
           const snap = await deepseekBalanceClient.snapshot();
           const primary = snap.balance.balance_infos[0];
           if (primary !== undefined) {
-            routingTelemetry.updateBalance(providerId, {
+            writer.updateBalance(providerId, {
               balance: parseDecimalOrZero(primary.total_balance),
               granted_balance: parseDecimalOrZero(primary.granted_balance),
               topped_up_balance: parseDecimalOrZero(primary.topped_up_balance),
@@ -1326,7 +1337,7 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
               available: snap.balance.is_available,
               fetched_at: snap.fetched_at,
             });
-            routingTelemetry.updateSubscriptionQuota(providerId, {
+            writer.updateSubscriptionQuota(providerId, {
               balance_supported: true,
               fetched_at: snap.fetched_at,
             });
@@ -1338,7 +1349,7 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
             : [];
           const primary = infos[0];
           if (primary !== undefined) {
-            routingTelemetry.updateBalance(providerId, {
+            writer.updateBalance(providerId, {
               balance: parseDecimalOrZero(String(primary['total_balance'] ?? '0')),
               granted_balance: parseDecimalOrZero(String(primary['granted_balance'] ?? '0')),
               topped_up_balance: parseDecimalOrZero(String(primary['topped_up_balance'] ?? '0')),
@@ -1346,7 +1357,7 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
               available: res.data?.['is_available'] !== false,
               fetched_at: clock.now(),
             });
-            routingTelemetry.updateSubscriptionQuota(providerId, {
+            writer.updateSubscriptionQuota(providerId, {
               balance_supported: true,
               fetched_at: clock.now(),
             });
@@ -1380,20 +1391,20 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
       }
     }
     for (const [providerId, target] of mimoTargets.entries()) {
-      if (targetProvider !== undefined && targetProvider !== providerId) continue;
+      if (!shouldProbe(providerId)) continue;
       try {
         if (providerId === 'mimo' && target.accessPath === 'mimo.openai-chat') {
           const mimoCreds = credentialResolver.credentialsFor('mimo.openai-chat');
           const modeForMimo = credentialResolver.billingModeFor?.('mimo.openai-chat', mimoCreds[0]);
           const snap = await mimoBalanceClient.snapshot(modeForMimo);
           if (snap.kind === 'token_plan') {
-            routingTelemetry.updateCredits(providerId, {
+            writer.updateCredits(providerId, {
               remaining_credits: snap.info.quota.remaining_credits,
               used_credits: snap.info.quota.used_credits,
               total_credits: snap.info.quota.total_credits,
               fetched_at: clock.now(),
             });
-            routingTelemetry.updateSubscriptionQuota(providerId, {
+            writer.updateSubscriptionQuota(providerId, {
               balance_supported: true,
               plan_type: snap.info.plan_code || 'token_plan',
               period_start: snap.info.period.start_at,
@@ -1403,13 +1414,13 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
           } else {
             const primary = snap.info.balance_infos[0];
             if (primary !== undefined) {
-              routingTelemetry.updateBalance(providerId, {
+              writer.updateBalance(providerId, {
                 balance: parseDecimalOrZero(primary.total_available),
                 currency: primary.currency || 'CNY',
                 available: snap.info.is_available,
                 fetched_at: clock.now(),
               });
-              routingTelemetry.updateSubscriptionQuota(providerId, {
+              writer.updateSubscriptionQuota(providerId, {
                 balance_supported: true,
                 plan_type: 'payg',
                 fetched_at: clock.now(),
@@ -1427,13 +1438,13 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
             const quota = asRecord(res.data['quota']);
             const period = asRecord(res.data['period']);
             if (quota !== undefined && typeof quota['remaining_credits'] === 'number') {
-              routingTelemetry.updateCredits(providerId, {
+              writer.updateCredits(providerId, {
                 remaining_credits: quota['remaining_credits'],
                 used_credits: typeof quota['used_credits'] === 'number' ? quota['used_credits'] : 0,
                 total_credits: typeof quota['total_credits'] === 'number' ? quota['total_credits'] : 0,
                 fetched_at: clock.now(),
               });
-              routingTelemetry.updateSubscriptionQuota(providerId, {
+              writer.updateSubscriptionQuota(providerId, {
                 balance_supported: true,
                 plan_type: typeof res.data['plan_code'] === 'string' ? res.data['plan_code'] : 'token_plan',
                 ...(typeof period?.['start_at'] === 'string' ? { period_start: period['start_at'] } : {}),
@@ -1447,13 +1458,13 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
               : [];
             const primary = infos[0];
             if (primary !== undefined) {
-              routingTelemetry.updateBalance(providerId, {
+              writer.updateBalance(providerId, {
                 balance: parseDecimalOrZero(String(primary['total_available'] ?? '0')),
                 currency: typeof primary['currency'] === 'string' ? primary['currency'] : 'CNY',
                 available: res.data['is_available'] !== false,
                 fetched_at: clock.now(),
               });
-              routingTelemetry.updateSubscriptionQuota(providerId, {
+              writer.updateSubscriptionQuota(providerId, {
                 balance_supported: true,
                 plan_type: 'payg',
                 fetched_at: clock.now(),
@@ -1483,7 +1494,7 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
       }
     }
     for (const [providerId, accessPath] of codexTargets.entries()) {
-      if (targetProvider !== undefined && targetProvider !== providerId) continue;
+      if (!shouldProbe(providerId)) continue;
       try {
         const res = await fetchJsonWithAuth(
           accessPath,
@@ -1531,14 +1542,14 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
           const balRaw = creditsObj?.['balance'];
           if (typeof balRaw === 'number' || typeof balRaw === 'string') {
             const balNum = typeof balRaw === 'number' ? balRaw : parseDecimalOrZero(balRaw);
-            routingTelemetry.updateBalance(providerId, {
+            writer.updateBalance(providerId, {
               balance: balNum,
               currency: 'USD',
               available: true,
               fetched_at: clock.now(),
             });
           }
-          routingTelemetry.updateSubscriptionQuota(providerId, {
+          writer.updateSubscriptionQuota(providerId, {
             balance_supported: true,
             quota_status: 'ok',
             ...(planType === undefined ? {} : { plan_type: planType }),
@@ -1547,14 +1558,14 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
             fetched_at: clock.now(),
           });
         } else if (res.status === 401 || res.status === 403) {
-          routingTelemetry.updateSubscriptionQuota(providerId, {
+          writer.updateSubscriptionQuota(providerId, {
             balance_supported: false,
             quota_status: 'unauthorized',
             quota_message: '凭据无权限',
             fetched_at: clock.now(),
           });
         } else if (res.status === 404) {
-          routingTelemetry.updateSubscriptionQuota(providerId, {
+          writer.updateSubscriptionQuota(providerId, {
             balance_supported: false,
             quota_status: 'unsupported',
             fetched_at: clock.now(),
@@ -1588,7 +1599,7 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
       }
     }
     for (const [providerId, accessPath] of opencodeTargets.entries()) {
-      if (targetProvider !== undefined && targetProvider !== providerId) continue;
+      if (!shouldProbe(providerId)) continue;
       try {
         const res = await fetchJsonWithAuth(
           accessPath,
@@ -1666,7 +1677,7 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
             d['monthly'] ?? d['month'] ?? asRecord(d['windows'])?.['monthly'],
           );
           const hasAnyMetric = h5 !== undefined || weekly !== undefined || monthly !== undefined;
-          routingTelemetry.updateSubscriptionQuota(providerId, {
+          writer.updateSubscriptionQuota(providerId, {
             balance_supported: hasAnyMetric,
             quota_status: hasAnyMetric ? 'ok' : 'unsupported',
             ...(hasAnyMetric
@@ -1688,7 +1699,7 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
             fetched_at: clock.now(),
           });
         } else if (res.status === 401 || res.status === 403) {
-          routingTelemetry.updateSubscriptionQuota(providerId, {
+          writer.updateSubscriptionQuota(providerId, {
             balance_supported: false,
             quota_status: 'unauthorized',
             plan_type: 'go',
@@ -1696,7 +1707,7 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
             fetched_at: clock.now(),
           });
         } else if (res.status === 404) {
-          routingTelemetry.updateSubscriptionQuota(providerId, {
+          writer.updateSubscriptionQuota(providerId, {
             balance_supported: false,
             quota_status: 'unsupported',
             fetched_at: clock.now(),
@@ -1729,7 +1740,7 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
       }
     }
     for (const [providerId, accessPath] of xaiTargets.entries()) {
-      if (targetProvider !== undefined && targetProvider !== providerId) continue;
+      if (!shouldProbe(providerId)) continue;
       try {
         const res = await fetchJsonWithAuth(
           accessPath,
@@ -1789,7 +1800,7 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
                 ? res.data['balance']
                 : undefined;
           if (prepaid !== undefined) {
-            routingTelemetry.updateBalance(providerId, {
+            writer.updateBalance(providerId, {
               balance: prepaid,
               currency: 'USD',
               available: true,
@@ -1800,7 +1811,7 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
             const isMonthly = periodType.toUpperCase().includes('MONTH');
             const is5h =
               periodType.toUpperCase().includes('HOUR') || periodType.toUpperCase().includes('5H');
-            routingTelemetry.updateSubscriptionQuota(providerId, {
+            writer.updateSubscriptionQuota(providerId, {
               balance_supported: true,
               quota_status: 'ok',
               plan_type: planType,
@@ -1821,7 +1832,7 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
             cred0?.storage.location === 'env' ||
             (cred0?.id.startsWith('env:') ?? false);
           if (!isStaticApiKey) {
-            routingTelemetry.updateSubscriptionQuota(providerId, {
+            writer.updateSubscriptionQuota(providerId, {
               balance_supported: false,
               quota_status: 'unauthorized',
               plan_type: 'grok-sub',
@@ -1899,7 +1910,7 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
     };
 
     for (const [providerId, accessPath] of openrouterTargets.entries()) {
-      if (targetProvider !== undefined && targetProvider !== providerId) continue;
+      if (!shouldProbe(providerId)) continue;
       try {
         const [creditsRes, keyRes] = await Promise.all([
           fetchJsonWithAuth(accessPath, 'https://openrouter.ai', '/api/v1/credits').catch(() => ({
@@ -1962,13 +1973,13 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
             grantedBalance !== undefined && grantedBalance > 0
               ? Math.round((total + grantedBalance) * 1_000_000) / 1_000_000
               : total;
-          routingTelemetry.updateCredits(providerId, {
+          writer.updateCredits(providerId, {
             total_credits: totalAll,
             used_credits: used,
             remaining_credits: totalBalance,
             fetched_at: clock.now(),
           });
-          routingTelemetry.updateBalance(providerId, {
+          writer.updateBalance(providerId, {
             balance: totalBalance,
             ...(grantedBalance !== undefined && grantedBalance > 0
               ? {
@@ -1980,7 +1991,7 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
             available: true,
             fetched_at: clock.now(),
           });
-          routingTelemetry.updateSubscriptionQuota(providerId, {
+          writer.updateSubscriptionQuota(providerId, {
             balance_supported: true,
             fetched_at: clock.now(),
           });
@@ -1992,13 +2003,13 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
               : keyUsed !== undefined
                 ? Math.round((remaining + keyUsed) * 1_000_000) / 1_000_000
                 : remaining;
-          routingTelemetry.updateCredits(providerId, {
+          writer.updateCredits(providerId, {
             total_credits: limitTotal,
             used_credits: keyUsed ?? Math.max(0, limitTotal - remaining),
             remaining_credits: remaining,
             fetched_at: clock.now(),
           });
-          routingTelemetry.updateBalance(providerId, {
+          writer.updateBalance(providerId, {
             balance: remaining,
             ...(grantedBalance !== undefined && grantedBalance > 0
               ? { granted_balance: grantedBalance }
@@ -2007,7 +2018,7 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
             available: true,
             fetched_at: clock.now(),
           });
-          routingTelemetry.updateSubscriptionQuota(providerId, {
+          writer.updateSubscriptionQuota(providerId, {
             balance_supported: true,
             fetched_at: clock.now(),
           });
@@ -2016,7 +2027,7 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
           creditsRes.status === 403 ||
           creditsRes.status === 404
         ) {
-          routingTelemetry.updateSubscriptionQuota(providerId, {
+          writer.updateSubscriptionQuota(providerId, {
             balance_supported: false,
             fetched_at: clock.now(),
           });
@@ -2024,6 +2035,17 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
       } catch {
         // 不支持或网络异常时忽略
       }
+    }
+  };
+
+  const telemetryRefresher = async (targetProvider?: string, polling = false) => {
+    // A provider can disappear (or be recreated with the same ID) during an upstream request.
+    const invalidated = new Set<string>();
+    activeProbes.add(invalidated);
+    try {
+      await refreshProviders(invalidated, targetProvider, polling);
+    } finally {
+      activeProbes.delete(invalidated);
     }
   };
 
@@ -2129,6 +2151,7 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
       }
     },
     onChannelDeactivated: (providerId) => {
+      for (const invalidated of activeProbes) invalidated.add(providerId);
       const existing = dynamicProviderCaps.get(providerId);
       if (existing === undefined) return;
       for (const e of existing) {
@@ -2682,7 +2705,9 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
   );
   container.registerValue(TOKENS.PipelineRunner, runner);
 
+  const polling = createTelemetryPolling(() => telemetryRefresher(undefined, true));
   const shutdown = async (): Promise<void> => {
+    polling.stop();
     await emitter.flush();
     emitter.close();
     await pluginHost.dispose();
@@ -2780,14 +2805,44 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
     modelSync,
     routeGraphs,
     routingTelemetry,
+    startTelemetryPolling: polling.start,
+    stopTelemetryPolling: polling.stop,
     shutdown,
   };
 }
 
-// ---------------------------------------------------------------------------
-// 管理面装配（可选；全都不传则整块不存在）
-// ---------------------------------------------------------------------------
+export function createTelemetryPolling(refresh: () => Promise<void>) {
+  let warmup: NodeJS.Timeout | undefined;
+  let interval: NodeJS.Timeout | undefined;
+  let busy = false;
+  async function tick() {
+    if (busy) return;
+    busy = true;
+    try {
+      await refresh();
+    } catch {
+      // Keep the last snapshot and retry on the next tick.
+    } finally {
+      busy = false;
+    }
+  }
+  function stop() {
+    clearTimeout(warmup);
+    clearInterval(interval);
+    warmup = interval = undefined;
+  }
+  function start(intervalMs = 300_000) {
+    stop();
+    if (!Number.isInteger(intervalMs) || intervalMs <= 0 || intervalMs > 2_147_483_647) return;
+    warmup = setTimeout(() => {
+      interval = setInterval(tick, intervalMs).unref();
+      void tick();
+    }, 3_000).unref();
+  }
+  return { start, stop };
+}
 
+// 管理面装配（可选；全都不传则整块不存在）
 export interface AdminAssembly {
   aliasResolver: import('./admin/aliases.js').AliasResolver;
   adminService: import('./admin/service.js').AdminService;

@@ -252,6 +252,8 @@ const server = await startHttpServer({
   startup: async () => { await gateway.loadSettings(); },
 });
 
+gateway.startTelemetryPolling(Number(process.env['AG_TELEMETRY_POLL_INTERVAL_MS'] ?? 300_000));
+server.once('close', gateway.stopTelemetryPolling);
 server.on('error', (err) => {
   console.error('[server] 监听失败：', err.message);
   process.exit(1);
@@ -271,6 +273,7 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, async () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    gateway.stopTelemetryPolling();
     const drainTimeoutMs = Number(process.env['AG_DRAIN_TIMEOUT_MS'] ?? 60_000);
     console.log(`\n[server] 收到 ${sig}，停止接收新连接并等待在途请求完成（最长 ${drainTimeoutMs}ms）…`);
     await new Promise((resolve) => {

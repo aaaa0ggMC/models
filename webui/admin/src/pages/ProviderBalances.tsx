@@ -147,13 +147,13 @@ function estimateCashProjection(
 
 function hasUpstreamQuotaData(s: ProviderTelemetrySnapshotDto): boolean {
   return (
+    s.balance_supported === true || s.credit_usage_pct !== undefined ||
+    s.window_5h.upstream_remaining_tokens !== undefined ||
     s.quota_status === 'unauthorized' ||
     s.balance !== undefined ||
     s.remaining_credits !== undefined ||
     s.total_credits !== undefined ||
-    s.windows?.h5?.used_percent !== undefined ||
-    s.windows?.weekly?.used_percent !== undefined ||
-    s.windows?.monthly?.used_percent !== undefined ||
+    pickPrimaryWindow(s) !== null ||
     s.window_5h.upstream_remaining_requests !== undefined
   );
 }
@@ -263,7 +263,6 @@ function WindowRow({
   );
 }
 
-/** 选出最值得在 Brief 卡片展示的主配额窗口（优先展示百分比最高的窗口）。 */
 function pickPrimaryWindow(
   s: ProviderTelemetrySnapshotDto,
 ): { label: string; win: SubscriptionWindowQuotaDto; defaultSec: number } | null {
@@ -277,306 +276,46 @@ function pickPrimaryWindow(
     { label: '30天', win: s.windows?.monthly, defaultSec: 30 * 86400 },
   ];
   const withPct = candidates.filter((c): c is { label: string; win: SubscriptionWindowQuotaDto; defaultSec: number } =>
-    c.win?.used_percent !== undefined,
+    c.win?.used_percent !== undefined || c.win?.limit_usd !== undefined,
   );
   if (withPct.length === 0) return null;
   withPct.sort((a, b) => (b.win.used_percent ?? 0) - (a.win.used_percent ?? 0));
   return withPct[0] ?? null;
 }
 
-function BalanceBriefCard({
-  nowSec,
-  s,
-  title,
-  onSelect,
-}: {
-  nowSec: number;
-  s: ProviderTelemetrySnapshotDto;
-  title: string;
-  onSelect: () => void;
-}): React.JSX.Element {
-  const hasCash = s.balance !== undefined;
-  const hasCredits = s.remaining_credits !== undefined || s.total_credits !== undefined;
-  const primaryWin = pickPrimaryWindow(s);
-  const cashProjection = estimateCashProjection(s);
-  const creditsProjection = estimateCreditsProjection(s, Date.now());
+function balanceStatus(s: ProviderTelemetrySnapshotDto, enabled: boolean) {
+  if (!enabled) return ['neutral', '已停用'] as const;
+  if (s.quota_status === 'unauthorized') return ['warning', '无权限'] as const;
+  if (s.window_5h.upstream_remaining_requests === 0 || s.window_5h.upstream_remaining_tokens === 0 ||
+      (pickPrimaryWindow(s)?.win.used_percent ?? 0) >= 100) return ['warning', '限流'] as const;
+  return s.available ? ['success', '可用'] as const : ['danger', '异常'] as const;
+}
 
-  let briefBody: React.ReactNode = null;
-  if (s.quota_status === 'unauthorized') {
-    briefBody = (
-      <div
-        className="ag-secondary"
-        style={{
-          padding: '8px 10px',
-          borderRadius: 8,
-          background: 'var(--ag-surface-raised)',
-          fontSize: 12,
-        }}
-      >
-        {s.quota_message ?? '凭据无权限'}
-      </div>
-    );
-  } else if (hasCash) {
-    briefBody = (
-      <div
-        style={{
-          padding: '10px 12px',
-          borderRadius: 8,
-          background: 'var(--ag-surface-raised)',
-          display: 'grid',
-          gap: 4,
-        }}
-      >
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'baseline',
-            gap: 8,
-          }}
-        >
-          <span className="ag-secondary" style={{ fontSize: 12 }}>
-            账户余额
-          </span>
-          <span className="ag-mono ag-tabular" style={{ fontSize: 18, fontWeight: 700 }}>
-            {s.balance?.toFixed(2)} {s.currency ?? ''}
-          </span>
-        </div>
-        {s.granted_balance !== undefined && s.granted_balance > 0 && (
-          <div className="ag-secondary ag-mono ag-tabular" style={{ fontSize: 11 }}>
-            含赠金 {s.granted_balance.toFixed(2)}
-          </div>
-        )}
-        {s.credit_usage_pct !== undefined && <ProgressBar pct={s.credit_usage_pct} />}
-        {cashProjection ? (
-          <div
-            className="ag-mono ag-tabular"
-            style={{
-              display: 'flex',
-              justifyContent: 'space-between',
-              fontSize: 11,
-              color: cashProjection.warn ? 'var(--ag-warning)' : 'var(--ag-text-secondary)',
-            }}
-          >
-            <span>预计可用 {cashProjection.daysText}</span>
-            <span>日均 {cashProjection.dailyText}</span>
-          </div>
-        ) : hasCredits && s.credit_usage_pct !== undefined ? (
-          <div className="ag-secondary ag-mono ag-tabular" style={{ fontSize: 11 }}>
-            已用 {Math.round(s.credit_usage_pct * 10) / 10}%
-          </div>
-        ) : null}
-      </div>
-    );
-  } else if (hasCredits) {
-    const pct =
-      s.credit_usage_pct !== undefined
-        ? Math.round(s.credit_usage_pct * 10) / 10
-        : undefined;
-    briefBody = (
-      <div
-        style={{
-          padding: '10px 12px',
-          borderRadius: 8,
-          background: 'var(--ag-surface-raised)',
-          display: 'grid',
-          gap: 6,
-        }}
-      >
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'baseline',
-            gap: 8,
-            fontSize: 12,
-          }}
-        >
-          <span className="ag-secondary">订阅积分</span>
-          <span className="ag-mono ag-tabular" style={{ fontWeight: 600 }}>
-            {`剩 ${formatCompactCredits(s.remaining_credits)} / ${formatCompactCredits(s.total_credits)}`}
-            {pct !== undefined ? ` (${pct}%)` : ''}
-          </span>
-        </div>
-        {pct !== undefined && <ProgressBar pct={pct} />}
-        {creditsProjection && (
-          <div
-            className="ag-mono ag-tabular"
-            style={{
-              fontSize: 11,
-              color: creditsProjection.warn ? 'var(--ag-warning)' : 'var(--ag-text-secondary)',
-            }}
-          >
-            {creditsProjection.text}
-          </div>
-        )}
-      </div>
-    );
-  } else if (primaryWin) {
-    const pct = Math.min(
-      100,
-      Math.max(0, Math.round((primaryWin.win.used_percent ?? 0) * 10) / 10),
-    );
-    const remaining = remainingWindow(primaryWin.win, s.fetched_at, nowSec);
-    const resetText = formatReset(remaining);
-    const proj = estimateWindowProjection(
-      primaryWin.win,
-      pct,
-      primaryWin.defaultSec,
-      remaining,
-    );
-    briefBody = (
-      <div
-        style={{
-          padding: '10px 12px',
-          borderRadius: 8,
-          background: 'var(--ag-surface-raised)',
-          display: 'grid',
-          gap: 6,
-        }}
-      >
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'baseline',
-            gap: 8,
-            fontSize: 12,
-          }}
-        >
-          <span className="ag-secondary">{primaryWin.label}配额</span>
-          <span className="ag-mono ag-tabular" style={{ fontWeight: 600 }}>
-            已用 {pct}%
-          </span>
-        </div>
-        <ProgressBar pct={pct} />
-        {resetText && <span className="ag-secondary ag-tabular">{resetText}</span>}
-        {proj && (
-          <div
-            className="ag-mono ag-tabular"
-            style={{
-              fontSize: 11,
-              color: proj.warn ? 'var(--ag-warning)' : 'var(--ag-text-secondary)',
-            }}
-          >
-            {proj.text}
-          </div>
-        )}
-      </div>
-    );
-  } else {
-    const monthly = s.windows?.monthly;
-    const reqs = monthly?.requests ?? s.window_5h.requests;
-    const toks = monthly?.tokens ?? s.window_5h.tokens;
-    briefBody = (
-      <div
-        style={{
-          padding: '10px 12px',
-          borderRadius: 8,
-          background: 'var(--ag-surface-raised)',
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          fontSize: 12,
-        }}
-      >
-        <span className="ag-secondary">30天用量</span>
-        <span className="ag-mono ag-tabular" style={{ fontWeight: 500 }}>
-          {reqs} 次 · {formatTokens(toks)}
-        </span>
-      </div>
-    );
-  }
-
-  return (
-    <div
-      role="button"
-      tabIndex={0}
-      className="ag-card ag-card-float-in ag-balance-card"
-      style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 10 }}
-      onClick={onSelect}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          onSelect();
-        }
-      }}
-    >
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'flex-start',
-          justifyContent: 'space-between',
-          gap: 8,
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
-          <ProviderIcon providerId={s.provider} size={20} />
-          <div style={{ minWidth: 0 }}>
-            <div
-              style={{
-                fontWeight: 600,
-                fontSize: 14,
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}
-            >
-              {title}
-            </div>
-            <div
-              className="ag-secondary ag-mono"
-              style={{
-                fontSize: 11,
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}
-            >
-              {s.provider}
-            </div>
-          </div>
-        </div>
-        <div
-          style={{
-            display: 'flex',
-            gap: 4,
-            flexWrap: 'wrap',
-            justifyContent: 'flex-end',
-            flexShrink: 0,
-          }}
-        >
-          {s.plan_type && <StatusBadge tone="info">{s.plan_type}</StatusBadge>}
-          {s.quota_status === 'unauthorized' && (
-            <StatusBadge tone="warning">无权限</StatusBadge>
-          )}
-          {s.is_off_peak && <StatusBadge tone="success">闲时</StatusBadge>}
-          <StatusBadge tone={s.available ? 'success' : 'danger'}>
-            {s.available ? '可用' : '不可用'}
-          </StatusBadge>
-        </div>
-      </div>
-
-      {briefBody}
-
-      <div
-        className="ag-secondary ag-mono"
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          fontSize: 11,
-        }}
-      >
-        <span>
-          {s.fetched_at !== undefined
-            ? `更新 ${new Date(s.fetched_at).toLocaleTimeString('zh-CN')}`
-            : ''}
-        </span>
-        <span style={{ color: 'var(--ag-accent)' }}>详情 ›</span>
-      </div>
-    </div>
-  );
+function BalanceSummary({ s, nowSec }: { s: ProviderTelemetrySnapshotDto; nowSec: number }) {
+  if (s.quota_status === 'unauthorized') return <span className="ag-secondary">无查询权限</span>;
+  const primary = pickPrimaryWindow(s);
+  const cash = estimateCashProjection(s);
+  const pct = s.credit_usage_pct ?? primary?.win.used_percent;
+  const reset = primary && formatReset(remainingWindow(primary.win, s.fetched_at, nowSec));
+  const { upstream_remaining_requests: requests, upstream_remaining_tokens: tokens } = s.window_5h;
+  let amount = '—';
+  if (s.balance !== undefined) amount = `${s.balance.toFixed(2)} ${s.currency ?? ''}`;
+  else if (s.remaining_credits !== undefined || s.total_credits !== undefined) {
+    amount = `剩 ${formatCompactCredits(s.remaining_credits)} / ${formatCompactCredits(s.total_credits)}`;
+  } else if (primary) {
+    amount = primary.win.used_percent !== undefined
+      ? `${primary.label}剩余 ${Math.max(0, 100 - primary.win.used_percent).toFixed(1)}%`
+      : `${primary.label}上限 ${formatUsd(primary.win.limit_usd!)}`;
+  } else if (requests !== undefined) amount = `剩 ${requests} 次`;
+  else if (tokens !== undefined) amount = `剩 ${formatTokens(tokens)} Token`;
+  return <div className="ag-balance-summary">
+    <strong className="ag-mono">{amount}</strong>
+    {pct !== undefined && <ProgressBar pct={pct} />}
+    <small className="ag-secondary">{[
+      pct !== undefined && `已用 ${Math.round(pct * 10) / 10}%`,
+      cash && `预计可用 ${cash.daysText}`, reset,
+    ].filter(Boolean).join(' · ')}</small>
+  </div>;
 }
 
 export function ProviderBalancesPage(): React.JSX.Element {
@@ -590,8 +329,8 @@ export function ProviderBalancesPage(): React.JSX.Element {
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [refreshingOne, setRefreshingOne] = useState<string | null>(null);
-  const [probingIds, setProbingIds] = useState<Set<string>>(() => new Set());
-  const [revealedOrder, setRevealedOrder] = useState<string[]>([]);
+  const [query, setQuery] = useState('');
+  const [showAll, setShowAll] = useState(false);
   const [refreshProgress, setRefreshProgress] = useState<{ done: number; total: number } | null>(
     null,
   );
@@ -604,7 +343,6 @@ export function ProviderBalancesPage(): React.JSX.Element {
     const runId = ++runIdRef.current;
     if (doRefresh) {
       setRefreshing(true);
-      setRevealedOrder([]);
     } else {
       setLoading(true);
     }
@@ -612,7 +350,7 @@ export function ProviderBalancesPage(): React.JSX.Element {
     try {
       const [telRes, pRes] = await Promise.all([
         adminApi.getRoutingTelemetry(),
-        adminApi.listProviders().catch(() => ({ items: [] as ProviderConfig[] })),
+        adminApi.listProviders(),
       ]);
       if (runIdRef.current !== runId) return;
 
@@ -620,31 +358,10 @@ export function ProviderBalancesPage(): React.JSX.Element {
       setProviders(pRes.items);
       setLoading(false);
 
-      if (!doRefresh) {
-        setSnapshots(baseSnapshots);
-        setRevealedOrder(Object.keys(baseSnapshots));
-        return;
-      }
-
-      const targetIds = Array.from(
-        new Set([
-          ...pRes.items.filter((p) => p.enabled).map((p) => p.id),
-          ...Object.keys(baseSnapshots),
-        ]),
-      );
-
-      if (targetIds.length === 0) {
-        const res = await adminApi.refreshRoutingTelemetry();
-        if (runIdRef.current !== runId) return;
-        const nextSnaps = res.snapshots ?? {};
-        setSnapshots(nextSnaps);
-        setRevealedOrder(Object.keys(nextSnaps));
-        return;
-      }
-
+      setSnapshots(baseSnapshots);
+      if (!doRefresh) return;
+      const targetIds = pRes.items.filter(p => p.enabled).map(p => p.id);
       let done = 0;
-      setSnapshots({});
-      setProbingIds(new Set(targetIds));
       setRefreshProgress({ done: 0, total: targetIds.length });
 
       let failures = 0;
@@ -655,19 +372,12 @@ export function ProviderBalancesPage(): React.JSX.Element {
             const snap = res.snapshots?.[pid];
             if (snap !== undefined) {
               setSnapshots((prev) => ({ ...prev, [pid]: snap }));
-              setRevealedOrder((prev) => (prev.includes(pid) ? prev : [...prev, pid]));
             } else failures++;
           } catch {
             failures++;
           } finally {
             if (runIdRef.current !== runId) return;
             done += 1;
-            setProbingIds((prev) => {
-              if (!prev.has(pid)) return prev;
-              const next = new Set(prev);
-              next.delete(pid);
-              return next;
-            });
             setRefreshProgress({ done, total: targetIds.length });
           }
       }
@@ -692,7 +402,6 @@ export function ProviderBalancesPage(): React.JSX.Element {
       if (runIdRef.current === runId) {
         setLoading(false);
         setRefreshing(false);
-        setProbingIds(new Set());
         setRefreshProgress(null);
       }
     }
@@ -705,7 +414,6 @@ export function ProviderBalancesPage(): React.JSX.Element {
       const snap = res.snapshots?.[pid];
       if (snap !== undefined) {
         setSnapshots((prev) => ({ ...prev, [pid]: snap }));
-        setRevealedOrder((prev) => (prev.includes(pid) ? prev : [...prev, pid]));
       }
     } catch (err) {
       setError(
@@ -719,52 +427,23 @@ export function ProviderBalancesPage(): React.JSX.Element {
   }, []);
 
   useEffect(() => {
-    void loadData(true);
+    void loadData();
     return () => { runIdRef.current++; };
   }, [loadData]);
 
-  const providerNameMap = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const p of providers) map.set(p.id, p.label || p.id);
-    return map;
-  }, [providers]);
-
-  // 渐进展示：加载成功一个弹出一张，按完成先后顺次落位，避免旧卡片先全弹出来再干等
-  const visibleCards = useMemo(() => {
-    const orderIndex = new Map<string, number>();
-    revealedOrder.forEach((id, idx) => orderIndex.set(id, idx));
-    return Object.values(snapshots)
-      .filter((s) => {
-        if (probingIds.has(s.provider)) {
-          return false;
-        }
-        if (s.quota_status === 'unauthorized') {
-          return true;
-        }
-        if (s.balance_supported === false) {
-          // 若明确不支持，仅在网关本地有 30 天用量记录时展示本地统计
-          return (s.windows?.monthly?.requests ?? 0) > 0 || s.window_5h.requests > 0;
-        }
-        return (
-          hasUpstreamQuotaData(s) ||
-          (s.windows?.monthly?.requests ?? 0) > 0 ||
-          s.window_5h.requests > 0
-        );
-      })
-      .sort((a, b) => {
-        const ia = orderIndex.get(a.provider);
-        const ib = orderIndex.get(b.provider);
-        if (ia !== undefined && ib !== undefined) return ia - ib;
-        if (ia !== undefined) return -1;
-        if (ib !== undefined) return 1;
-        return a.provider.localeCompare(b.provider);
-      });
-  }, [snapshots, probingIds, revealedOrder]);
-
-  const selectedSnapshot = selectedId ? snapshots[selectedId] : undefined;
-  const selectedTitle = selectedSnapshot
-    ? (providerNameMap.get(selectedSnapshot.provider) ?? selectedSnapshot.provider)
-    : '';
+  const rows = useMemo(() => providers.flatMap(provider => {
+    const s = snapshots[provider.id];
+    if (!s || s.provider !== provider.id) return [];
+    return [{ provider, s, status: balanceStatus(s, provider.enabled), supported: hasUpstreamQuotaData(s) }];
+  }), [providers, snapshots]);
+  const supported = rows.filter(row => row.supported);
+  const term = query.trim().toLowerCase();
+  const visible = (showAll ? rows : supported).filter(({ provider, s }) =>
+    `${provider.label} ${provider.id} ${s.plan_type ?? ''}`.toLowerCase().includes(term));
+  const selected = rows.find(row => row.provider.id === selectedId);
+  const selectedSnapshot = selected?.s;
+  const selectedTitle = selected?.provider.label || selectedId;
+  const busy = loading || refreshing || refreshingOne !== null;
   const selectedHasCash = selectedSnapshot?.balance !== undefined;
   const selectedHasCredits =
     selectedSnapshot !== undefined &&
@@ -784,7 +463,7 @@ export function ProviderBalancesPage(): React.JSX.Element {
           <button
             type="button"
             className="ag-btn ag-btn-primary ag-tabular"
-            disabled={refreshing || refreshingOne !== null}
+            disabled={busy}
             onClick={() => void loadData(true)}
           >
             {refreshing
@@ -797,39 +476,50 @@ export function ProviderBalancesPage(): React.JSX.Element {
       />
 
       <ErrorBanner error={error} onDismiss={() => setError(null)} />
-      {visibleCards.length > 0 && <StatStrip items={[
-        ['渠道', visibleCards.length], ['有余额数据', visibleCards.filter(s => s.balance !== undefined).length],
-        ['有窗口配额', visibleCards.filter(s => pickPrimaryWindow(s)).length],
-        ['无权限', visibleCards.filter(s => s.quota_status === 'unauthorized').length],
-      ]} />}
-
-      {loading || (refreshing && visibleCards.length === 0) ? (
-        <div className="ag-card ag-secondary ag-tabular">
-          {refreshProgress !== null && refreshProgress.total > 0
-            ? `探测余量中 (${refreshProgress.done}/${refreshProgress.total})…`
-            : '加载中…'}
-        </div>
-      ) : visibleCards.length === 0 ? (
-        <EmptyState
-          message="暂无可展示的余额数据"
-        />
+      <StatStrip items={[
+        ['余额与配额', supported.length],
+        ['有窗口配额', supported.filter(({ s }) => pickPrimaryWindow(s)).length],
+        ['待处理', supported.filter(({ status }) => status[0] === 'warning' || status[0] === 'danger').length],
+      ]} />
+      <div className="ag-toolbar">
+        <input type="search" className="ag-input" aria-label="搜索渠道" placeholder="搜索渠道或套餐"
+          value={query} onChange={e => setQuery(e.target.value)} />
+        <label style={{ marginLeft: 'auto' }}><input type="checkbox" checked={showAll}
+          onChange={e => setShowAll(e.target.checked)} /> 全部渠道</label>
+      </div>
+      {loading ? <div className="ag-card ag-secondary">加载中…</div> : !visible.length ? (
+        <EmptyState message={term ? '未找到渠道' : '请先配置余额或配额'} />
       ) : (
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 300px), 1fr))',
-            gap: 12,
-          }}
-        >
-          {visibleCards.map((s) => (
-            <BalanceBriefCard
-              nowSec={nowSec}
-              key={s.provider}
-              s={s}
-              title={providerNameMap.get(s.provider) ?? s.provider}
-              onSelect={() => setSelectedId(s.provider)}
-            />
-          ))}
+        <div className="ag-table-wrap">
+          <table className="ag-table ag-balances ag-tabular">
+            <thead><tr>
+              <th>渠道</th>
+              <th>状态</th>
+              <th>余额 / 配额</th>
+              <th>30 天用量</th>
+              <th>更新时间</th>
+              <th>操作</th>
+            </tr></thead>
+            <tbody>{visible.map(({ provider, s, status }) => {
+              const monthly = s.windows?.monthly;
+              return <tr key={provider.id}>
+                <td><div className="ag-toolbar">
+                  <ProviderIcon providerId={provider.id} size={20} />
+                  <div><strong>{provider.label || provider.id}</strong><br /><code className="ag-secondary">{provider.id}</code></div>
+                  {s.plan_type && <StatusBadge tone="info">{s.plan_type}</StatusBadge>}
+                  {s.is_off_peak && <StatusBadge tone="success">闲时</StatusBadge>}
+                </div></td>
+                <td><StatusBadge tone={status[0]}>{status[1]}</StatusBadge></td>
+                <td><BalanceSummary s={s} nowSec={nowSec} /></td>
+                <td>{monthly ? <>{monthly.requests ?? 0} 次 · {formatTokens(monthly.tokens ?? 0)} Token<br />
+                  <small className="ag-secondary">日均 {formatUsd((monthly.cash_usd ?? 0) / 30)}</small></> : '—'}</td>
+                <td className="ag-mono">{s.fetched_at === undefined ? '—' : new Date(s.fetched_at).toLocaleTimeString('zh-CN', { hour12: false })}</td>
+                <td><button className="ag-btn ag-btn-sm" disabled={busy || !provider.enabled}
+                  onClick={() => void refreshSingle(provider.id)}>{refreshingOne === provider.id ? '刷新中' : '刷新'}</button>{' '}
+                  <button className="ag-btn ag-btn-sm" onClick={() => setSelectedId(provider.id)}>详情</button></td>
+              </tr>;
+            })}</tbody>
+          </table>
         </div>
       )}
 
@@ -851,7 +541,7 @@ export function ProviderBalancesPage(): React.JSX.Element {
               <button
                 type="button"
                 className="ag-btn ag-btn-sm"
-                disabled={refreshing || refreshingOne !== null}
+                disabled={busy || !selected?.provider.enabled}
                 onClick={() => void refreshSingle(selectedSnapshot.provider)}
               >
                 {refreshingOne === selectedSnapshot.provider ? '刷新中…' : '刷新此渠道'}

@@ -103,6 +103,7 @@ export interface RoutingTelemetryHub {
   optionsForProvider(provider: string, accessPath?: string): ProviderRoutingOptionSpec[];
   extensionsForProvider?(provider: string, accessPath?: string): ProviderExtensionPointSpec[];
   knownProviders?(): string[];
+  removeProvider?(provider: string): void;
   updateBalance(
     provider: string,
     data: {
@@ -239,6 +240,13 @@ export class DefaultRoutingTelemetryHub implements RoutingTelemetryHub {
   private readonly liveEvents: LiveUsageEvent[] = [];
 
   constructor(private readonly deps: RoutingTelemetryHubDeps) {}
+
+  removeProvider(provider: string): void {
+    this.balances.delete(provider);
+    this.credits.delete(provider);
+    this.rateHeaders.delete(provider);
+    this.quotas.delete(provider);
+  }
 
   updateBalance(
     provider: string,

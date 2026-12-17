@@ -1032,6 +1032,7 @@ export class AdminService {
     const provider = await this.getProvider(id);
     const deleted = await this.deps.store.delete(PROVIDER_KIND, id);
     if (deleted) {
+      this.deps.routingTelemetry?.removeProvider?.(id);
       if (provider !== undefined) {
         const accessPath = accessPathIdForDialect(id, provider.dialect);
         this.deps.credentialResolver.unregisterAccessPath?.(accessPath);
@@ -1893,6 +1894,10 @@ export class AdminService {
   }
 
   async getRoutingTelemetry(): Promise<RoutingTelemetryResponse> {
+    return this.routingTelemetryResponse(false);
+  }
+
+  private async routingTelemetryResponse(includePresets: boolean): Promise<RoutingTelemetryResponse> {
     const providers = await this.listProviders();
     const providerIds = Array.from(
       new Set([
@@ -1902,7 +1907,7 @@ export class AdminService {
       ]),
     );
     const snapshots: Record<string, ProviderTelemetrySnapshotDto> =
-      this.deps.routingTelemetry?.allSnapshots(providerIds) ?? {};
+      this.deps.routingTelemetry?.allSnapshots(includePresets ? providerIds : providers.map(p => p.id)) ?? {};
     const provider_options: Record<string, ProviderRoutingOptionSpecDto[]> = {};
     const provider_extensions: Record<
       string,
@@ -1938,7 +1943,8 @@ export class AdminService {
         },
       };
     }
-    return this.getRoutingTelemetry();
+    // Explicit bulk refresh also supports credential-only routing presets.
+    return this.routingTelemetryResponse(true);
   }
 
   // ---- 能力矩阵（只读，与 ir/capability.ts 同源）----
