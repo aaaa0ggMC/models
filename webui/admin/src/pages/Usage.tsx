@@ -443,7 +443,9 @@ export function UsagePage({
                     </td>
                     <td>
                       <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                        <StatusBadge tone={r.status === 'ok' ? 'success' : 'warning'}>
+                        <StatusBadge
+                          tone={r.status === 'ok' || r.status === 'success' ? 'success' : 'warning'}
+                        >
                           {r.status}
                         </StatusBadge>
                         {r.finish_reason && (

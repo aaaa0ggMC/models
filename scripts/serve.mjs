@@ -28,6 +28,7 @@ const DIST = process.env['AG_DIST_DIR'] || path.join(ROOT, 'dist');
 const DATA = path.join(os.homedir(), 'ai-workspace', 'ag-data');
 
 const { createGateway } = await import(`${DIST}/composition-root.js`);
+const { syncModelsWithOnlineModelsDev } = await import(`${DIST}/admin/provider-models.js`);
 const { startHttpServer } = await import(`${DIST}/http/server.js`);
 const { createModelsEndpoints } = await import(`${DIST}/http/models-endpoint.js`);
 const storage = await import(`${DIST}/storage/index.js`);
@@ -253,7 +254,18 @@ const server = await startHttpServer({
 });
 
 gateway.startTelemetryPolling(Number(process.env['AG_TELEMETRY_POLL_INTERVAL_MS'] ?? 300_000));
-server.once('close', gateway.stopTelemetryPolling);
+const modelsDevPollMs = Number(process.env['AG_MODELS_DEV_POLL_INTERVAL_MS'] ?? 6 * 3600_000);
+let modelsDevTimer;
+if (Number.isInteger(modelsDevPollMs) && modelsDevPollMs > 0) {
+  void syncModelsWithOnlineModelsDev([]).catch(() => undefined);
+  modelsDevTimer = setInterval(() => {
+    void syncModelsWithOnlineModelsDev([]).catch(() => undefined);
+  }, modelsDevPollMs).unref();
+}
+server.once('close', () => {
+  gateway.stopTelemetryPolling();
+  if (modelsDevTimer !== undefined) clearInterval(modelsDevTimer);
+});
 server.on('error', (err) => {
   console.error('[server] 监听失败：', err.message);
   process.exit(1);
