@@ -156,7 +156,7 @@ export interface BalanceProbePort {
  * （看板的 token 列永远是 0）。
  */
 export interface UsageUnitsView {
-  tokens?: { input_tokens?: number; output_tokens?: number };
+  tokens?: { input_tokens?: number; output_tokens?: number; cache_read_tokens?: number; cache_write_tokens?: number; reasoning_tokens?: number };
 }
 
 /** usage 记录源（metering 的内存 sink；只读）。 */
@@ -368,8 +368,9 @@ function resolveRecordCostUsd(
     price_snapshot?: { currency?: string } | null;
   },
   pricingService?: PricingService,
-): { cashUsd: number; asApiUsd: number; unpriced: boolean; currency: string } {
-  const currency = (r.cost.currency ?? r.price_snapshot?.currency ?? 'USD').toUpperCase();
+): { cashUsd: number; asApiUsd: number; asApiNative: number; unpriced: boolean; currency: string } {
+  let currency = (r.cost.currency ?? r.price_snapshot?.currency ?? 'USD').toUpperCase();
+  let asApiNative = r.cost.as_api.total;
   const cashUsd = toUsdAmount(r.cost.cash.total, currency);
   let asApiUsd = toUsdAmount(r.cost.as_api.total, currency);
   let unpriced = r.cost.status === 'unpriced' || r.cost.status === 'pending_price';
@@ -397,22 +398,23 @@ function resolveRecordCostUsd(
             input_tokens: inTok,
             output_tokens: outTok,
             total_tokens: inTok + outTok,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            reasoning_tokens: 0,
+            cache_read_tokens: t.cache_read_tokens ?? 0,
+            cache_write_tokens: t.cache_write_tokens ?? 0,
+            reasoning_tokens: t.reasoning_tokens ?? 0,
           },
         },
         source: 'provider',
       },
     });
-    if (repriced.cost.status === 'priced' && repriced.cost.as_api.total > 0) {
-      const repricedCur = repriced.cost.currency ?? repriced.price_snapshot?.currency ?? 'USD';
-      asApiUsd = toUsdAmount(repriced.cost.as_api.total, repricedCur);
+    if (repriced.cost.status === 'priced') {
+      currency = (repriced.cost.currency ?? repriced.price_snapshot?.currency ?? 'USD').toUpperCase();
+      asApiNative = repriced.cost.as_api.total;
+      asApiUsd = toUsdAmount(asApiNative, currency);
       unpriced = false;
     }
   }
 
-  return { cashUsd, asApiUsd, unpriced, currency };
+  return { cashUsd, asApiUsd, asApiNative, unpriced, currency };
 }
 
 export function buildUsageTimeseries(
@@ -484,6 +486,7 @@ export class AdminService {
     modality: CapabilityEntry['modality'];
   }> = [];
   private readonly hiddenModels = new Set<string>();
+  private readonly channelOverlays: Array<{ base: CapabilityEntry; applied: CapabilityEntry }> = [];
 
   constructor(private readonly deps: AdminServiceDeps) {
     const resolverWithHook = this.deps.credentialResolver as unknown as {
@@ -682,6 +685,11 @@ export class AdminService {
       created_at: prev?.created_at ?? now,
       updated_at: now,
     };
+    if (provider.model_source.kind === 'static') {
+      const sameOrigin = prev?.base_url === provider.base_url && prev.dialect === provider.dialect;
+      provider.model_metadata = mergeSelectedMetadata(provider.model_source.models,
+        sameOrigin ? prev.model_metadata : undefined, input.model_metadata);
+    }
     await this.deps.store.put(PROVIDER_KIND, input.id, provider);
 
     // 若调用方传入了 api_keys，则替换该渠道名下的 API Key / 环境变量凭据（保留 OAuth 订阅凭据）
@@ -814,6 +822,10 @@ export class AdminService {
 
   /** 重算 provider 运行时投影（存储 → access path / 静态能力 / 凭据 / namespace 规则）。 */
   async refreshProviderRuntime(): Promise<void> {
+    const registry = this.deps.capabilityRegistry;
+    for (const { base, applied } of this.channelOverlays.splice(0)) {
+      if (registry.find(base.access_path, base.model, base.modality) === applied) registry.register(base);
+    }
     for (const ref of this.managedChannelCapabilities.splice(0)) {
       this.deps.capabilityRegistry.unregister(ref.access_path, ref.model, ref.modality);
     }
@@ -836,11 +848,14 @@ export class AdminService {
           access_path: accessPathIdForDialect(p.id, p.dialect),
           models: p.model_source.kind === 'static' ? [...p.model_source.models] : [],
           enabled: p.enabled,
+          updated_at: p.updated_at,
           ...(this.deps.config?.channelAutoDisable === true && p.auto_disabled !== undefined
             ? { auto_disabled: { ...p.auto_disabled } }
             : {}),
           builtin_tools: p.builtin_tools ?? {},
           ...(p.pricing === undefined ? {} : { pricing: p.pricing }),
+          upstreamPrices: Object.fromEntries(Object.entries(p.model_metadata ?? {})
+            .flatMap(([id, m]) => m.pricing ? [[id, m.pricing]] : [])),
         })),
       );
     }
@@ -969,7 +984,7 @@ export class AdminService {
           // 则不再重复以 chat 模态挂到对话端点上（含复制出来的副本渠道）
           const hasSpecializedModality = this.deps.capabilityRegistry
             .list()
-            .some((e) => e.model === model && e.modality !== 'chat');
+            .some((e) => e.model === model && e.modality !== 'chat' && providerFromAccessPath(e.access_path) === provider.id);
           if (hasSpecializedModality) {
             continue;
           }
@@ -1006,6 +1021,16 @@ export class AdminService {
       }
     }
 
+    // 在所有专用端点和已有内置条目登记后统一投影，避免 continue 跳过元数据。
+    const active = new Map(providers.filter((p) => p.enabled && p.model_source.kind === 'static').map((p) => [p.id, p]));
+    const providerOf = this.deps.providerOfAccessPath ?? providerFromAccessPath;
+    for (const base of registry.list()) {
+      const meta = active.get(providerOf(base.access_path))?.model_metadata?.[base.model];
+      if (!meta) continue;
+      const applied = withChannelMetadata(base, meta);
+      registry.register(applied);
+      this.channelOverlays.push({ base, applied });
+    }
     await this.syncCredentialsToResolver();
 
     const byProvider = new Map<string, Set<string>>();
@@ -1037,11 +1062,7 @@ export class AdminService {
         const accessPath = accessPathIdForDialect(id, provider.dialect);
         this.deps.credentialResolver.unregisterAccessPath?.(accessPath);
         this.deps.onChannelDeactivated?.(id, accessPath);
-        if (provider.model_source.kind === 'static') {
-          for (const model of provider.model_source.models) {
-            this.deps.capabilityRegistry.unregister(accessPath, model, 'chat');
-          }
-        }
+        // refreshProviderRuntime 仅移除本渠道动态登记的条目，恢复内置条目。
       }
       await this.refreshProviderRuntime();
       await this.audit(actor, 'provider.delete', `provider/${id}`, 'ok');
@@ -2010,7 +2031,7 @@ export class AdminService {
         ns !== undefined && ns !== ''
           ? { namespace: ns, namespaced_id: `${ns}/${entry.model}` }
           : {};
-      const offline = enrichModelsWithCachedOrOfflineMetadata([{ id: entry.model }])[0];
+      const offline = enrichModelsWithCachedOrOfflineMetadata([{ id: entry.model }], visibility.providerOf(entry.access_path))[0];
       const metaFields: Partial<CapabilityMatrixItem> = {
         ...(entry.context_window === undefined && offline?.context_window !== undefined
           ? { context_window: offline.context_window }
@@ -2028,7 +2049,7 @@ export class AdminService {
         offline.output_modalities.length > 0
           ? { output_modalities: offline.output_modalities }
           : {}),
-        ...(offline?.reasoning !== undefined ? { reasoning: offline.reasoning } : {}),
+        ...(entry.reasoning === undefined && offline?.reasoning !== undefined ? { reasoning: offline.reasoning } : {}),
       };
       const pricingFields: Partial<CapabilityMatrixItem> = {};
       if (this.deps.pricingService !== undefined) {
@@ -2224,6 +2245,7 @@ export class AdminService {
         ),
       ]);
 
+      let persisted = false;
       for (const settled of channelResults) {
         if (settled.status !== 'fulfilled') continue;
         const { provider, res } = settled.value;
@@ -2232,35 +2254,28 @@ export class AdminService {
         const byId = new Map(res.models.map((m) => [m.id, m]));
         for (const m of res.models) discovered.add(m.id);
 
+        if (provider.model_source.kind === 'static') {
+          // 重新读取原始记录，不写回展示 DTO（keys/has_key），跳过拉取期间已编辑的渠道。
+          const stored = await this.deps.store.get<ProviderConfig>(PROVIDER_KIND, provider.id);
+          if (!stored || stored.updated_at !== provider.updated_at || stored.model_source.kind !== 'static') continue;
+          const models = stored.model_source.models;
+          const metadata = mergeSelectedMetadata(models, stored.model_metadata, Object.fromEntries(byId));
+          if (JSON.stringify(metadata) === JSON.stringify(stored.model_metadata)) continue;
+          for (const id of models) {
+            if (JSON.stringify(metadata[id]) !== JSON.stringify(stored.model_metadata?.[id])) updated.add(id);
+          }
+          await this.deps.store.put(PROVIDER_KIND, provider.id, { ...stored, model_metadata: metadata, updated_at: this.deps.clock.now() });
+          persisted = true;
+          continue;
+        }
+
         for (const entry of this.deps.capabilityRegistry.list()) {
           if (providerOf(entry.access_path) !== provider.id) continue;
           const meta = byId.get(entry.model);
           if (meta === undefined) continue;
 
-          const nextInputModalities = meta.input_modalities?.filter(
-            (v): v is 'text' | 'image' => v === 'text' || v === 'image',
-          );
-          const nextOutputModalities = meta.output_modalities?.filter(
-            (v): v is 'text' => v === 'text',
-          );
-          const nextEntry: CapabilityEntry = {
-            ...entry,
-            ...(meta.context_window !== undefined ? { context_window: meta.context_window } : {}),
-            ...(meta.max_output_tokens !== undefined
-              ? { max_output_tokens: meta.max_output_tokens }
-              : {}),
-            ...(nextInputModalities !== undefined && nextInputModalities.length > 0
-              ? { input_modalities: nextInputModalities }
-              : {}),
-            ...(nextOutputModalities !== undefined && nextOutputModalities.length > 0
-              ? { output_modalities: nextOutputModalities }
-              : {}),
-          };
-          const changed =
-            nextEntry.context_window !== entry.context_window ||
-            nextEntry.max_output_tokens !== entry.max_output_tokens ||
-            nextEntry.input_modalities?.join(',') !== entry.input_modalities?.join(',') ||
-            nextEntry.output_modalities?.join(',') !== entry.output_modalities?.join(',');
+          const nextEntry = withChannelMetadata(entry, meta);
+          const changed = JSON.stringify(nextEntry) !== JSON.stringify(entry);
           if (changed) {
             this.deps.capabilityRegistry.register(nextEntry);
             updated.add(entry.model);
@@ -2268,6 +2283,7 @@ export class AdminService {
         }
       }
 
+      if (persisted) await this.refreshProviderRuntime();
       const mergedResult = {
         discovered: [...discovered],
         updated: [...updated],
@@ -2383,7 +2399,7 @@ export class AdminService {
     let unpriced_count = 0;
 
     for (const r of records) {
-      const { cashUsd, asApiUsd, unpriced, currency } = resolveRecordCostUsd(
+      const { cashUsd, asApiUsd, asApiNative, unpriced, currency } = resolveRecordCostUsd(
         r,
         this.deps.pricingService,
       );
@@ -2400,7 +2416,7 @@ export class AdminService {
         requests: 0,
       };
       curBucket.cash_total += r.cost.cash.total;
-      curBucket.as_api_total += r.cost.as_api.total > 0 ? r.cost.as_api.total : asApiUsd;
+      curBucket.as_api_total += asApiNative;
       curBucket.requests += 1;
       byCurrency.set(currency, curBucket);
 
@@ -3405,13 +3421,54 @@ function structuredCloneish<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
+function mergeSelectedMetadata(ids: string[], old: ProviderConfig['model_metadata'], incoming: ProviderConfig['model_metadata']) {
+  return Object.fromEntries(ids.map((id) => {
+    const prev = old?.[id];
+    const next = incoming?.[id];
+    const merged: UpstreamModelDto = { ...prev, ...next, id };
+    const fallback = new Set(prev?.fallback_fields ?? []);
+    for (const key of Object.keys(next ?? {})) {
+      if (!next?.fallback_fields?.includes(key)) fallback.delete(key);
+      else if (prev && Object.hasOwn(prev, key) && !fallback.has(key)) Object.assign(merged, { [key]: prev[key as keyof UpstreamModelDto] });
+      else fallback.add(key);
+    }
+    merged.fallback_fields = [...fallback];
+    if (merged.reasoning === false && !fallback.has('reasoning')) delete merged.effort;
+    if (prev?.pricing && next?.pricing && prev.pricing.currency === next.pricing.currency) {
+      merged.pricing = { ...prev.pricing, ...next.pricing };
+    }
+    return [id, merged] as const;
+  }));
+}
+
+function withChannelMetadata(base: CapabilityEntry, meta: UpstreamModelDto): CapabilityEntry {
+  const entry = { ...base };
+  for (const key of ['context_window', 'max_output_tokens', 'input_modalities', 'output_modalities', 'reasoning'] as const) {
+    const value = meta[key];
+    if (value === undefined || (base[key] !== undefined && meta.fallback_fields?.includes(key))) continue;
+    if (key === 'context_window' || key === 'max_output_tokens') {
+      if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) continue;
+    } else if (key === 'reasoning') {
+      if (typeof value !== 'boolean' || (meta.fallback_fields?.includes(key) && (base.effort || meta.effort))) continue;
+    } else if (!Array.isArray(value) || !value.length || !value.every(v => typeof v === 'string')) continue;
+    Object.assign(entry, { [key]: value });
+  }
+  if (entry.reasoning === false) delete entry.effort;
+  else if (Array.isArray(meta.effort?.levels)) {
+    if (meta.effort.levels.length) entry.reasoning = true;
+    entry.effort = { supported_levels: [...meta.effort.levels],
+      ...(meta.effort.default === undefined ? {} : { default_level: meta.effort.default }) };
+  }
+  return entry;
+}
+
 function hydrateProviderModelMetadata(provider: ProviderConfig): ProviderConfig {
   if (provider.model_source.kind !== 'static' || provider.model_source.models.length === 0) {
     return provider;
   }
   const saved = provider.model_metadata ?? {};
   const inputs: UpstreamModelDto[] = provider.model_source.models.map((id) => saved[id] ?? { id });
-  const enriched = enrichModelsWithCachedOrOfflineMetadata(inputs);
+  const enriched = enrichModelsWithCachedOrOfflineMetadata(inputs, provider.id);
   const nextMeta: Record<string, UpstreamModelDto> = {};
   for (const m of enriched) {
     nextMeta[m.id] = m;

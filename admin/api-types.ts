@@ -249,6 +249,7 @@ export interface ProviderUpsertRequest {
   /** 命名空间；省略或空串 = 不启用（同不留这个字段）。 */
   namespace?: string;
   model_source: ProviderConfig['model_source'];
+  model_metadata?: ProviderConfig['model_metadata'];
   /** 服务端工具默认注入开关；省略 = 全关。 */
   builtin_tools?: ProviderBuiltinToolDefaults;
   pricing?: ChannelPricingConfig;
@@ -366,8 +367,11 @@ export interface UpstreamModelDto {
     input?: number;
     output?: number;
     cache_read?: number;
+    cache_write?: number;
+    reasoning?: number;
     currency?: string;
   };
+  fallback_fields?: string[];
   metadata_source?: 'upstream' | 'models.dev' | 'inferred';
   /**
    * effort 档位（**归一化形状**，不是 `/models` 的 wire 形状）。

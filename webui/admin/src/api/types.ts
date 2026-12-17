@@ -133,6 +133,7 @@ export interface ProviderUpsertRequest {
   base_url: string;
   namespace?: string;
   model_source: ProviderConfig['model_source'];
+  model_metadata?: ProviderConfig['model_metadata'];
   builtin_tools?: ProviderBuiltinToolDefaults;
   pricing?: ChannelPricingConfig;
   capability_overrides?: ProviderConfig['capability_overrides'];
@@ -176,6 +177,8 @@ export interface UpstreamModelDto {
     capability?: string;
   };
   metadata_source?: 'upstream' | 'models.dev' | 'inferred';
+  fallback_fields?: string[];
+  pricing?: { input?: number; output?: number; cache_read?: number; cache_write?: number; reasoning?: number; currency?: string };
   effort?: { levels: string[]; default?: string };
   constraints?: string[];
 }

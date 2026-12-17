@@ -1051,6 +1051,23 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
   const routeGraphs = options.routeGraphs ?? new InMemoryRouteGraphRegistry();
   let isModelHiddenFn = (_modelId: string): boolean => false;
   const modelCatalog = new ModelCatalog({
+    currentPricing(provider, model, access_path) {
+      const channel = providerRuntime.channelFor?.(provider) ?? providerRuntime.get(provider);
+      if (!access_path || !channel?.enabled) return undefined;
+      const snap = pricingService.price({ provider, model, access_path, ts: clock.now(),
+        usage: { units: {}, source: 'provider' } }).price_snapshot;
+      if (!snap) return undefined;
+      const version = snap.price_table_version;
+      const online = version.startsWith('models.dev-online-');
+      if (!online && version !== 'channel-upstream' && version !== 'channel-override') return undefined;
+      const currency = snap.currency ?? 'USD';
+      return {
+        currency, unit: `${currency} per 1M tokens (token slots)`, rates: snap.rates,
+        table_version: version, tiers: [], rule_sets: [],
+        source_url: online ? 'https://models.dev/api.json' : `channel:${provider}`,
+        fetched_at: online ? version.slice('models.dev-online-'.length) : new Date(channel.updated_at ?? clock.now()).toISOString(),
+      };
+    },
     capabilityRegistry,
     sources: metadataSources,
     upstream: modelSync,
@@ -2106,7 +2123,12 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
 
   // ---- 定价服务（S10 + 管理面模型目录 + 工具/音频/模态端点共用同一个分层聚合定价实例）----
   const channelPricingResolver: ChannelPricingResolver = {
+    channelFor(key) {
+      if (providerRuntime.channelFor) return providerRuntime.channelFor(key);
+      return providerRuntime.get(key) ?? providerRuntime.entries().find((e) => e.access_path === key);
+    },
     pricingFor(accessPathOrProvider: string) {
+      if (providerRuntime.channelFor) return providerRuntime.channelFor(accessPathOrProvider)?.pricing;
       const byId = providerRuntime.get(accessPathOrProvider);
       if (byId?.pricing !== undefined) return byId.pricing;
       for (const entry of providerRuntime.entries()) {
@@ -2163,7 +2185,7 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
       const ap = `${provider.id}.${provider.dialect.replace('.', '-')}`;
       const matched =
         knownCatalogCaps.find((c) => c.access_path === ap && c.model === model) ??
-        knownCatalogCaps.find((c) => c.model === model);
+        knownCatalogCaps.find((c) => c.access_path.startsWith(`${provider.id}.`) && c.model === model);
       return enrichEntryWithModelsDev(matched ?? {}, model);
     },
     // 内置对话端点（95 §6.1）。除推理链路外的依赖都在这里齐；runner 用 thunk

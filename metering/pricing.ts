@@ -153,6 +153,20 @@ export interface ChannelPricingConfig {
 /** 按 access_path / provider 查询渠道级定价配置（组合根从 runtime 注入）。 */
 export interface ChannelPricingResolver {
   pricingFor(accessPathOrProvider: string): ChannelPricingConfig | undefined;
+  channelFor?(accessPathOrProvider: string): {
+    namespace: string;
+    models: string[];
+    upstreamPrices?: Record<string, UpstreamTokenPrice>;
+  } | undefined;
+}
+
+export interface UpstreamTokenPrice {
+  currency?: string;
+  input?: number;
+  output?: number;
+  cache_read?: number;
+  cache_write?: number;
+  reasoning?: number;
 }
 
 /** 默认基准汇率（→ USD），用于多币种聚合汇总时的统一口径。 */

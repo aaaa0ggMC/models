@@ -490,7 +490,7 @@ export function ProviderPanelModal({
       const extraIds = new Set<string>([...previousSavedModels, ...selectedModels]);
       for (const oldId of extraIds) {
         if (!upstreamIds.has(oldId)) {
-          merged.push({ id: oldId });
+          merged.push(fetchedModels.find((m) => m.id === oldId) ?? { id: oldId });
         }
       }
       setFetchedModels(merged);

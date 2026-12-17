@@ -241,7 +241,7 @@ export function createModelsEndpoints(options: ModelsEndpointOptions): ModelsEnd
           (m) => Array.isArray(m.namespaced_ids) && m.namespaced_ids.includes(decoded),
         );
         if (hit !== undefined) {
-          record = await catalog.get(hit.id);
+          record = await catalog.get(hit.id, hit.provider);
         }
       }
       if (

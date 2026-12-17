@@ -87,6 +87,7 @@ export type AccessPathCredentialLister = (
 ) => { requires_credential: boolean; credentials: Array<{ type: string }> } | undefined;
 
 export interface ModelCatalogOptions {
+  currentPricing?: (provider: string, model: string, accessPath?: string) => ModelPricing | undefined;
   capabilityRegistry: CapabilityRegistryReader & { register?(entry: CapabilityEntry): void };
   /** 离线层 + 配置层来源（不含上游层——上游由同步服务持有）。 */
   sources?: ModelMetadataSource[];
@@ -180,6 +181,7 @@ const CANONICAL_CHAT_PARAMS: ReadonlyArray<string> = [
 ];
 
 export class ModelCatalog {
+  private readonly currentPricing: ModelCatalogOptions['currentPricing'];
   private readonly capabilityRegistry: ModelCatalogOptions['capabilityRegistry'];
   private readonly sources: ModelMetadataSource[];
   private readonly upstream: UpstreamSnapshotProvider | undefined;
@@ -210,6 +212,7 @@ export class ModelCatalog {
   private readonly configOverriddenFields = new Map<string, Set<string>>();
 
   constructor(options: ModelCatalogOptions) {
+    this.currentPricing = options.currentPricing;
     this.capabilityRegistry = options.capabilityRegistry;
     this.sources = options.sources ?? [];
     this.upstream = options.upstream;
@@ -326,9 +329,9 @@ export class ModelCatalog {
   }
 
   /** `GET /v1/models/{id}`；找不到返回 undefined（HTTP 层给 404）。 */
-  async get(id: string): Promise<CanonicalModelRecord | undefined> {
+  async get(id: string, provider?: string): Promise<CanonicalModelRecord | undefined> {
     await this.ready();
-    return this.buildAll().find((r) => r.id === id);
+    return this.buildAll().find((r) => r.id === id && (provider === undefined || r.provider === provider));
   }
 
   /** 全部记录（含退役项；测试与 dog-fooding 用）。 */
@@ -406,7 +409,7 @@ export class ModelCatalog {
   private groupByModel(): Map<string, ModelContributions> {
     const grouped = new Map<string, ModelContributions>();
     const ensure = (provider: string, model: string): ModelContributions => {
-      const key = `${provider}/${model}`;
+      const key = `${provider}\0${model}`;
       let group = grouped.get(key);
       if (group === undefined) {
         group = { provider, model, entries: [], contributions: [] };
@@ -507,6 +510,15 @@ export class ModelCatalog {
     for (const contribution of ordered) {
       this.applyContribution(record, contribution);
     }
+    const pricing = this.currentPricing?.(group.provider, group.model, record.access_paths?.[0]?.access_path);
+    if (pricing && !ordered.some((c) => c.layer === 'config' && c.meta.pricing)) {
+      record.pricing = pricing;
+      record.provenance.fields['pricing'] = pricing.table_version;
+    }
+    if (record.reasoning === false && record.provenance.fields['reasoning'] === 'capability-matrix') {
+      delete record.effort;
+      delete record.provenance.fields['effort'];
+    }
 
     // 3) 派生字段与 provenance
     this.applyDerived(record, group);
@@ -547,6 +559,10 @@ export class ModelCatalog {
 
     const first = entries[0];
     if (first !== undefined) {
+      if (first.reasoning !== undefined) {
+        record.reasoning = first.reasoning;
+        record.provenance.fields['reasoning'] = matrixSource;
+      }
       if (first.context_window !== undefined) {
         record.context_window = first.context_window;
         record.provenance.fields['context_window'] = matrixSource;
@@ -663,7 +679,7 @@ export class ModelCatalog {
     if (meta.temperature !== undefined) set('temperature', meta.temperature);
     if (meta.structured_output !== undefined) set('structured_output', meta.structured_output);
     if (meta.tool_call !== undefined) set('tool_call', meta.tool_call);
-    if (meta.reasoning !== undefined) set('reasoning', meta.reasoning);
+    if (meta.reasoning !== undefined && record.provenance.fields['reasoning'] !== 'capability-matrix') set('reasoning', meta.reasoning);
     if (meta.attachment !== undefined) set('attachment', meta.attachment);
     if (meta.aliases !== undefined) set('aliases', [...meta.aliases]);
     if (meta.retired !== undefined) set('retired', meta.retired);
@@ -687,7 +703,7 @@ export class ModelCatalog {
     if (meta.max_output_tokens !== undefined && record.max_output_tokens === undefined) {
       set('max_output_tokens', meta.max_output_tokens);
     }
-    if (meta.effort !== undefined && record.effort === undefined) {
+    if (meta.effort !== undefined && record.effort === undefined && record.reasoning !== false) {
       record.effort = mergeEffort(undefined, meta.effort);
       record.provenance.fields['effort'] = sourceId;
     }
@@ -831,7 +847,7 @@ export class ModelCatalog {
     if (lastError !== undefined) record.provenance.last_error = lastError;
 
     // 配置层覆盖矩阵字段的记录（applyConfigOverrides 写入）
-    const overridden = this.configOverriddenFields.get(record.id);
+    const overridden = this.configOverriddenFields.get(`${record.provider}\0${record.id}`);
     if (overridden !== undefined) {
       for (const field of overridden) {
         record.provenance.fields[field] = 'config:local';
@@ -861,15 +877,19 @@ export class ModelCatalog {
       const snapshot = this.snapshots.get(source.id);
       if (snapshot === undefined) continue;
       for (const meta of snapshot.models) {
-        const overridden = this.configOverriddenFields.get(meta.id) ?? new Set<string>();
+        const provider = meta.provider ?? source.providers?.[0];
         for (const entry of this.capabilityRegistry.list()) {
           if (entry.model !== meta.id) continue;
+          const owner = this.providerResolver(entry.access_path);
+          if (provider !== undefined && provider !== owner) continue;
+          const key = `${owner}\0${meta.id}`;
+          const overridden = this.configOverriddenFields.get(key) ?? new Set<string>();
           const patch = configMatrixPatch(meta, entry);
           if (patch === undefined) continue;
           this.capabilityRegistry.register({ ...entry, ...patch });
-          for (const key of Object.keys(patch)) overridden.add(key);
+          for (const field of Object.keys(patch)) overridden.add(field);
+          this.configOverriddenFields.set(key, overridden);
         }
-        if (overridden.size > 0) this.configOverriddenFields.set(meta.id, overridden);
       }
     }
   }
@@ -898,9 +918,11 @@ function configMatrixPatch(
   }
   if (meta.input_modalities !== undefined) {
     patch.input_modalities = [...meta.input_modalities].filter(
-      (m): m is 'text' | 'image' => m === 'text' || m === 'image',
+      (m) => m !== 'document',
     );
   }
+  if (meta.output_modalities !== undefined) patch.output_modalities = [...meta.output_modalities];
+  if (meta.reasoning !== undefined) patch.reasoning = meta.reasoning;
   if (meta.effort !== undefined) {
     patch.effort = {
       supported_levels: [...meta.effort.levels],
@@ -957,7 +979,7 @@ function mergeConstraints(
 
 /** pricing 合并：rates 逐 slot 合并，tiers/rule_sets/holidays/as_api 取更高层。 */
 function mergePricing(base: ModelPricing | undefined, next: ModelPricing): ModelPricing {
-  if (base === undefined) return next;
+  if (base === undefined || base.currency !== next.currency) return next;
   return {
     ...base,
     ...next,
@@ -1140,9 +1162,9 @@ function synthesizeRouteGraphAbilities(
       ) ??
       records.find(
         (r) =>
-          r.id === `${provider}/${model}` ||
+          r.provider === provider && (r.id === `${provider}/${model}` ||
           r.id === model ||
-          (r.namespaced_ids?.includes(model) ?? false),
+          (r.namespaced_ids?.includes(model) ?? false)),
       ) ??
       records.find((r) => r.provider === provider && r.id.endsWith(`/${model}`));
     if (found !== undefined) matched.push(found);

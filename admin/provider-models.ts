@@ -191,6 +191,11 @@ export function decodeUpstreamModelsResponse(raw: unknown): DecodedUpstreamModel
             ? { default: effort['default_level'] }
             : {}),
         };
+      } else if (Array.isArray(effort?.['levels'])) {
+        dto.effort = {
+          levels: effort['levels'].filter((l): l is string => typeof l === 'string'),
+          ...(typeof effort['default'] === 'string' ? { default: effort['default'] } : {}),
+        };
       } else if (reasoningCap !== undefined && Array.isArray(reasoningCap['effort'])) {
         const levels = reasoningCap['effort'].filter((l): l is string => typeof l === 'string');
         if (levels.length > 0) {
@@ -207,6 +212,10 @@ export function decodeUpstreamModelsResponse(raw: unknown): DecodedUpstreamModel
       }
       const constraints = extractConstraints(rec);
       if (constraints !== undefined) dto.constraints = constraints;
+      const reasoning = rec['reasoning'] ?? rec['enable_reason'] ?? reasoningCap?.['supported'];
+      if (typeof reasoning === 'boolean') dto.reasoning = reasoning;
+      else if (dto.effort?.levels.length) dto.reasoning = true;
+
       // 提取上游自带单价（OpenCode Go `cost.text.input.price` / OpenRouter `pricing.prompt`）
       const costObj = asObj(rec['cost']);
       const costText = asObj(costObj?.['text']);
@@ -216,31 +225,27 @@ export function decodeUpstreamModelsResponse(raw: unknown): DecodedUpstreamModel
       const ocIn = costTextIn?.['price'];
       const ocOut = asObj(costText?.['output'])?.['price'];
       const ocCache = costTextInCache?.['read'] ?? asObj(costText?.['cache_read'])?.['price'];
+      const ocWrite = costTextInCache?.['write'] ?? asObj(costText?.['cache_write'])?.['price'];
       if (typeof ocIn === 'number' || typeof ocOut === 'number') {
         dto.pricing = {
           ...(typeof ocIn === 'number' ? { input: ocIn } : {}),
           ...(typeof ocOut === 'number' ? { output: ocOut } : {}),
           ...(typeof ocCache === 'number' ? { cache_read: ocCache } : {}),
+          ...(typeof ocWrite === 'number' ? { cache_write: ocWrite } : {}),
           currency: 'USD',
         };
-      } else if (pricingObj !== undefined) {
-        const pIn = Number(pricingObj['prompt']);
-        const pOut = Number(pricingObj['completion']);
-        const pCache = Number(pricingObj['input_cache_read']);
-        if (Number.isFinite(pIn) || Number.isFinite(pOut)) {
-          // OpenRouter pricing 是每 token 美元（< 0.01），换算为每 1M tokens
-          const scale =
-            (Number.isFinite(pIn) && pIn > 0 && pIn < 0.001) ||
-            (Number.isFinite(pOut) && pOut > 0 && pOut < 0.001)
-              ? 1_000_000
-              : 1;
-          dto.pricing = {
-            ...(Number.isFinite(pIn) ? { input: pIn * scale } : {}),
-            ...(Number.isFinite(pOut) ? { output: pOut * scale } : {}),
-            ...(Number.isFinite(pCache) ? { cache_read: pCache * scale } : {}),
-            currency: 'USD',
-          };
+      } else if (pricingObj !== undefined && (pricingObj['currency'] === undefined || pricingObj['currency'] === 'USD')) {
+        const prices: NonNullable<UpstreamModelDto['pricing']> = { currency: 'USD' };
+        for (const [slot, key] of [
+          ['input', 'prompt'], ['output', 'completion'], ['cache_read', 'input_cache_read'],
+          ['cache_write', 'input_cache_write'], ['reasoning', 'internal_reasoning'],
+        ] as const) {
+          const value = pricingObj[key];
+          if (typeof value !== 'number' && !(typeof value === 'string' && value.trim())) continue;
+          const rate = Number(value) * 1_000_000;
+          if (Number.isFinite(rate) && rate >= 0) prices[slot] = rate;
         }
+        if (prices.input !== undefined || prices.output !== undefined) dto.pricing = prices;
       }
       data.push(dto);
     }
@@ -262,7 +267,8 @@ export function decodeUpstreamModelsResponse(raw: unknown): DecodedUpstreamModel
             ? rec['slug']
             : rawName?.replace(/^models\//, '');
       if (rawId === undefined || rawId === '') continue;
-      const dto: UpstreamModelDto = { id: rawId };
+      // 复用 data[] 解码器，避免 Codex 的同名字段在 models[] 分支丢失。
+      const dto = decodeUpstreamModelsResponse({ data: [{ ...rec, id: rawId }] }).data[0]!;
       if (typeof rec['displayName'] === 'string') dto.name = rec['displayName'];
       else if (typeof rec['display_name'] === 'string') dto.name = rec['display_name'];
       else if (typeof rec['title'] === 'string') dto.name = rec['title'];
@@ -504,7 +510,7 @@ export function createProviderModelsPort(deps: ProviderModelsPortDeps): Provider
         );
       }
 
-      const enriched = enrichModelsWithOfflineMetadata(decoded.data);
+      const enriched = enrichModelsWithCachedOrOfflineMetadata(decoded.data, input.provider_id);
 
       return {
         ok: true,
@@ -591,11 +597,11 @@ function getOfflineModelsDevIndex(): Map<string, OfflineModelMeta> {
       providers?: Record<string, { models?: Array<Record<string, unknown>> }>;
     };
     const providers = raw.providers ?? {};
-    for (const p of Object.values(providers)) {
+    for (const [provider, p] of Object.entries(providers)) {
       if (!Array.isArray(p?.models)) continue;
       for (const m of p.models) {
         const id = typeof m['id'] === 'string' ? m['id'] : undefined;
-        if (!id || map.has(id)) continue;
+        if (!id) continue;
         const meta: OfflineModelMeta = {};
         if (typeof m['name'] === 'string') meta.name = m['name'];
         if (typeof m['context_window'] === 'number') meta.context_window = m['context_window'];
@@ -615,7 +621,8 @@ function getOfflineModelsDevIndex(): Map<string, OfflineModelMeta> {
           );
         }
         if (typeof m['reasoning'] === 'boolean') meta.reasoning = m['reasoning'];
-        map.set(id, meta);
+        map.set(`${provider.toLowerCase()}/${id}`, meta);
+        if (!map.has(id)) map.set(id, meta);
       }
     }
   } catch {
@@ -679,12 +686,13 @@ export function enrichModelsWithOfflineMetadata(models: UpstreamModelDto[]): Ups
  */
 export function enrichModelsWithCachedOrOfflineMetadata(
   models: UpstreamModelDto[],
+  provider?: string,
 ): UpstreamModelDto[] {
   const afterOnline =
     cachedOnlineIndex !== null
-      ? enrichModelsWithIndex(models, cachedOnlineIndex.map).models
+      ? enrichModelsWithIndex(models, cachedOnlineIndex.map, provider).models
       : models;
-  return enrichModelsWithIndex(afterOnline, getOfflineModelsDevIndex()).models;
+  return enrichModelsWithIndex(afterOnline, getOfflineModelsDevIndex(), provider).models;
 }
 
 function lookupIndexWithCandidates(
@@ -708,16 +716,17 @@ function lookupIndexWithCandidates(
 function enrichModelsWithIndex(
   models: UpstreamModelDto[],
   index: Map<string, OfflineModelMeta>,
+  provider?: string,
 ): { models: UpstreamModelDto[]; matchedCount: number } {
   let matchedCount = 0;
   const out = models.map((raw) => {
     const m: UpstreamModelDto = { ...raw };
-    const hadUpstreamMeta =
-      m.context_window !== undefined ||
-      m.max_output_tokens !== undefined ||
-      (m.input_modalities !== undefined && m.input_modalities.length > 0);
+    const keys = ['context_window', 'max_output_tokens', 'input_modalities', 'output_modalities', 'reasoning'] as const;
+    const fallback = new Set(raw.fallback_fields ?? (raw.metadata_source === 'models.dev' || raw.metadata_source === 'inferred' ? keys : []));
+    const hadUpstreamMeta = raw.pricing !== undefined || raw.effort !== undefined ||
+      keys.some((k) => raw[k] !== undefined && !fallback.has(k));
 
-    const offline = lookupIndexWithCandidates(index, m.id);
+    const offline = (provider ? index.get(`${provider.toLowerCase()}/${m.id}`) : undefined) ?? lookupIndexWithCandidates(index, m.id);
     let filledFromOffline = false;
     if (offline !== undefined) {
       matchedCount += 1;
@@ -787,6 +796,10 @@ function enrichModelsWithIndex(
       }
     }
 
+    for (const key of keys) {
+      if (m[key] !== undefined && raw[key] === undefined) fallback.add(key);
+    }
+    if (fallback.size) m.fallback_fields = [...fallback];
     if (hadUpstreamMeta) m.metadata_source = 'upstream';
     else if (filledFromOffline) m.metadata_source = 'models.dev';
     else if (filledFromInference) m.metadata_source = 'inferred';
@@ -842,7 +855,7 @@ const ONLINE_MODELS_DEV_TTL_MS = 5 * 60_000;
 function parseOnlineModelsDevIndex(raw: unknown): Map<string, OfflineModelMeta> {
   const map = new Map<string, OfflineModelMeta>();
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return map;
-  for (const provider of Object.values(raw as Record<string, unknown>)) {
+  for (const [providerId, provider] of Object.entries(raw as Record<string, unknown>)) {
     if (provider === null || typeof provider !== 'object' || Array.isArray(provider)) continue;
     const modelsObj = (provider as Record<string, unknown>)['models'];
     if (modelsObj === null || typeof modelsObj !== 'object' || Array.isArray(modelsObj)) continue;
@@ -850,7 +863,6 @@ function parseOnlineModelsDevIndex(raw: unknown): Map<string, OfflineModelMeta> 
       if (item === null || typeof item !== 'object' || Array.isArray(item)) continue;
       const rec = item as Record<string, unknown>;
       const id = typeof rec['id'] === 'string' && rec['id'] !== '' ? rec['id'] : key;
-      if (map.has(id)) continue;
       const meta: OfflineModelMeta = {};
       if (typeof rec['name'] === 'string') meta.name = rec['name'];
       const limit = asObj(rec['limit']);
@@ -870,7 +882,8 @@ function parseOnlineModelsDevIndex(raw: unknown): Map<string, OfflineModelMeta> 
         );
       }
       if (typeof rec['reasoning'] === 'boolean') meta.reasoning = rec['reasoning'];
-      map.set(id, meta);
+      map.set(`${providerId.toLowerCase()}/${id}`, meta);
+      if (!map.has(id)) map.set(id, meta);
     }
   }
   return map;
@@ -917,7 +930,15 @@ export async function syncModelsWithOnlineModelsDev(
     }
   }
 
-  const { models: enriched, matchedCount } = enrichModelsWithIndex(models, index);
+  const refreshable = models.map((m) => {
+    const next = { ...m };
+    const online = lookupIndexWithCandidates(index, m.id);
+    for (const key of ['context_window', 'max_output_tokens', 'input_modalities', 'output_modalities', 'reasoning'] as const) {
+      if (m.fallback_fields?.includes(key) && online?.[key] !== undefined) delete next[key];
+    }
+    return next;
+  });
+  const { models: enriched, matchedCount } = enrichModelsWithIndex(refreshable, index);
   return {
     ok: true,
     source: 'models.dev',

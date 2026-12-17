@@ -70,10 +70,14 @@ export interface ProviderRuntimeEntry {
   builtin_tools: ProviderBuiltinToolDefaults;
   /** 渠道级自定义单价表与倍率（用于聚合站分层计价 Tier 1 / 倍率放大）。 */
   pricing?: ChannelPricingConfig;
+  upstreamPrices?: Record<string, import('../metering/pricing.js').UpstreamTokenPrice>;
+  updated_at?: number;
 }
 
 /** 请求路径读 provider 运行时投影的窄接口（三个消费者共用）。 */
 export interface ProviderRuntimeIndex {
+  /** 计费热路径只读索引，避免每个请求复制所有渠道的模型数组。 */
+  channelFor?(key: string): Readonly<ProviderRuntimeEntry> | undefined;
   /** 当前全部条目（整表替换语义；调用方拿到的是拷贝）。 */
   entries(): ProviderRuntimeEntry[];
   /** 单个 provider（找不到 = undefined）。 */
@@ -99,6 +103,13 @@ export interface ProviderRuntimeIndex {
 /** 内存实现：一份 Map + 整体替换。 */
 export class InMemoryProviderRuntimeIndex implements ProviderRuntimeIndex {
   private table = new Map<string, ProviderRuntimeEntry>();
+
+  channelFor(key: string): Readonly<ProviderRuntimeEntry> | undefined {
+    const byId = this.table.get(key);
+    if (byId) return byId;
+    for (const row of this.table.values()) if (row.access_path === key) return row;
+    return undefined;
+  }
 
   entries(): ProviderRuntimeEntry[] {
     return [...this.table.values()].map((e) => ({

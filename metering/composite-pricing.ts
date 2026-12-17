@@ -168,18 +168,32 @@ export function createCompositePricingService(
     price(req: PricingRequest): PricingResult {
       const channelConfig = resolveChannelOverride(options.channelPricing, req);
       const multiplier = validMultiplier(channelConfig);
+      const channel = options.channelPricing?.channelFor?.(req.access_path ?? req.provider ?? '') ??
+        options.channelPricing?.channelFor?.(providerFromContext(req) ?? '');
+      const original = req.model;
+      if (channel?.namespace && original.startsWith(`${channel.namespace}/`) && !channel.models.includes(original)) {
+        req = { ...req, model: original.slice(channel.namespace.length + 1) };
+      }
 
       // Tier 1: 渠道级单模型自定义单价
-      const modelOverride = findModelOverride(channelConfig, req.model);
-      if (modelOverride !== undefined) {
+      const modelOverride = findModelOverride(channelConfig, original) ?? findModelOverride(channelConfig, req.model);
+      const quote = channel?.upstreamPrices?.[req.model];
+      const valid = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+      const upstream = quote && valid(quote.input) && valid(quote.output) &&
+        (quote.currency === undefined || quote.currency === 'USD')
+        ? { input: quote.input, output: quote.output,
+            ...(valid(quote.cache_read) ? { input_cache_hit: quote.cache_read } : {}),
+            ...(valid(quote.cache_write) ? { cache_write: quote.cache_write } : {}) }
+        : undefined;
+      const priceOverride = (modelOverride: ChannelModelRateOverride, synced: boolean): PricingResult => {
         const rates = buildOverrideRates(modelOverride, multiplier);
         const resolved: ResolvedPrice = {
           rates,
-          tier: multiplier === 1 ? 'custom' : `custom_x${multiplier}`,
+          tier: `${synced ? 'upstream' : 'custom'}${multiplier === 1 ? '' : `_x${multiplier}`}`,
           effective_from: '1970-01-01',
-          table_version: 'channel-override',
+          table_version: synced ? 'channel-upstream' : 'channel-override',
           rule_effective_from: '1970-01-01',
-          currency: channelConfig?.currency ?? 'USD',
+          currency: synced ? 'USD' : channelConfig?.currency ?? 'USD',
         };
         const estimated =
           req.usage.units.tokens === undefined && req.estimateText !== undefined
@@ -205,7 +219,8 @@ export function createCompositePricingService(
                 },
               }),
         };
-      }
+      };
+      if (modelOverride !== undefined) return priceOverride(modelOverride, false);
 
       // Tier 2: (provider / access_path, model) 二维专属服务匹配
       const ctx = {
@@ -253,6 +268,8 @@ export function createCompositePricingService(
         return applyMultiplierToResult(matched.price(req), req, multiplier);
       }
 
+      // 扁平报价不覆盖专属阶梯/峰谷规则。
+      if (upstream !== undefined) return priceOverride(upstream, true);
       // Tier 3: models.dev 目录兜底
       if (options.fallback !== undefined) {
         const fb = options.fallback.price(req);

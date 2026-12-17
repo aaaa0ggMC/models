@@ -107,6 +107,8 @@ const onlineByModel = new Map<string, PriceTable>();
 export function updateOnlineModelsDevPricing(raw: unknown): number {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return 0;
   let count = 0;
+  const nextProviders = new Map<string, Map<string, PriceTable>>();
+  const nextModels = new Map<string, PriceTable>();
   const fetchedAt = new Date().toISOString().slice(0, 10);
   for (const [providerKey, providerVal] of Object.entries(raw as Record<string, unknown>)) {
     if (providerVal === null || typeof providerVal !== 'object' || Array.isArray(providerVal)) {
@@ -115,10 +117,10 @@ export function updateOnlineModelsDevPricing(raw: unknown): number {
     const modelsObj = (providerVal as Record<string, unknown>)['models'];
     if (modelsObj === null || typeof modelsObj !== 'object' || Array.isArray(modelsObj)) continue;
     const pLower = providerKey.toLowerCase();
-    let pMap = onlineByProvider.get(pLower);
+    let pMap = nextProviders.get(pLower);
     if (pMap === undefined) {
       pMap = new Map<string, PriceTable>();
-      onlineByProvider.set(pLower, pMap);
+      nextProviders.set(pLower, pMap);
     }
     for (const [key, item] of Object.entries(modelsObj as Record<string, unknown>)) {
       if (item === null || typeof item !== 'object' || Array.isArray(item)) continue;
@@ -140,7 +142,7 @@ export function updateOnlineModelsDevPricing(raw: unknown): number {
       if (typeof c['cache_write'] === 'number' && Number.isFinite(c['cache_write'])) {
         rates.input_cache_write = c['cache_write'];
       }
-      if (Object.keys(rates).length === 0) continue;
+      if (Object.keys(rates).length === 0 || Object.values(rates).some((v) => v < 0)) continue;
       const table: PriceTable = {
         table_version: `models.dev-online-${fetchedAt}`,
         source_url: 'https://models.dev/api.json',
@@ -151,11 +153,17 @@ export function updateOnlineModelsDevPricing(raw: unknown): number {
       };
       const idLower = id.toLowerCase();
       pMap.set(idLower, table);
-      if (!onlineByModel.has(idLower)) {
-        onlineByModel.set(idLower, table);
+      if (!nextModels.has(idLower)) {
+        nextModels.set(idLower, table);
       }
       count += 1;
     }
+  }
+  if (count > 0) {
+    onlineByProvider.clear();
+    onlineByModel.clear();
+    for (const [key, value] of nextProviders) onlineByProvider.set(key, value);
+    for (const [key, value] of nextModels) onlineByModel.set(key, value);
   }
   return count;
 }
@@ -176,7 +184,7 @@ function makeBuiltinPriceTable(rates: {
         effective_from: '1970-01-01',
         tier: 'default',
         rates: {
-          input: rates.input,
+          input_cache_miss: rates.input,
           output: rates.output,
           ...(rates.input_cache_hit === undefined
             ? {}
@@ -302,6 +310,9 @@ export function createModelsDevPricingService(
   function lookupTable(model: string, provider?: string): PriceTable | undefined {
     const candidates = candidateModelIds(model);
     if (candidates.length === 0) return undefined;
+    if (/(?::free|-free)$/i.test(model.trim())) {
+      return makeBuiltinPriceTable({ input: 0, output: 0 });
+    }
 
     if (provider !== undefined && provider !== '') {
       const pLower = provider.toLowerCase();
@@ -337,11 +348,6 @@ export function createModelsDevPricingService(
     for (const c of candidates) {
       const builtin = BUILTIN_FALLBACK_RATES[c.toLowerCase()];
       if (builtin !== undefined) return makeBuiltinPriceTable(builtin);
-    }
-
-    // 兜底 1.5：明确标明免费的模型（*-free / *:free）记为 $0/$0 而非缺价
-    if (/(?::free|-free)$/i.test(model.trim())) {
-      return makeBuiltinPriceTable({ input: 0, output: 0 });
     }
 
     // 兜底 2：同家族最长前缀匹配（例如 grok-4.20-0309 -> grok-4.20 / grok-4）

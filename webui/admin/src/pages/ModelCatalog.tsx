@@ -60,7 +60,7 @@ function formatCatalogPricing(pricing: CapabilityMatrixEntry['pricing']): React.
   if (!pricing) {
     return <span className="ag-secondary">暂无定价</span>;
   }
-  const sym = pricing.currency === 'CNY' ? '¥' : '$';
+  const sym = pricing.currency === 'CNY' ? '¥' : pricing.currency === 'USD' ? '$' : `${pricing.currency} `;
   const r = pricing.rates;
   const inputRate = r['input_cache_miss'] ?? r['input'];
   const outputRate = r['output'];
@@ -155,7 +155,7 @@ function capabilityToModelDto(item: CapabilityMatrixEntry): UpstreamModelDto {
     ...(inputModalities !== undefined ? { input_modalities: inputModalities } : {}),
     ...(outputModalities !== undefined ? { output_modalities: outputModalities } : {}),
     ...(item.effort?.supported_levels && item.effort.supported_levels.length > 0
-      ? { reasoning: true }
+      ? { reasoning: true, effort: { levels: item.effort.supported_levels, default: item.effort.default_level } }
       : item.reasoning !== undefined
         ? { reasoning: item.reasoning }
         : {}),

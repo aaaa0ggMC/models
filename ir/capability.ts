@@ -64,9 +64,10 @@ export interface CapabilityEntry {
    */
   constraints?: ModelConstraints;
   /** 输入模态（/models 的 input_modalities：text / image）。路由做模态过滤用。 */
-  input_modalities?: Array<'text' | 'image'>;
-  /** 输出模态（/models 的 output_modalities，当前只有 text）。 */
-  output_modalities?: Array<'text'>;
+  input_modalities?: Array<'text' | 'image' | 'audio' | 'video' | 'pdf'>;
+  /** 上游声明的输出模态。 */
+  output_modalities?: Array<'text' | 'audio' | 'image' | 'video'>;
+  reasoning?: boolean;
   /** 上下文窗口 token 总数（/models 的 context_window，含输入与输出）。 */
   context_window?: number;
   /** 单次响应最大输出 token（/models 的 max_output_tokens，即 max_tokens 上限）。 */
