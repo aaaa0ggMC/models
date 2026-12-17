@@ -19,6 +19,7 @@ import {
   ErrorBanner,
   Modal,
   PageHeader,
+  StatStrip,
   StatusBadge,
   Switch,
 } from '../components/ui.js';
@@ -438,6 +439,11 @@ export function VirtualKeysPage(): React.JSX.Element {
       />
 
       <ErrorBanner error={error} onDismiss={() => setError(null)} />
+      {!loading && keys.length > 0 && <StatStrip items={[
+        ['全部密钥', keys.length], ['活跃', keys.filter(k => k.status === 'active').length],
+        ['限制模型', keys.filter(k => k.models?.length).length],
+        ['限制 IP', keys.filter(k => k.allowed_ips?.length).length],
+      ]} />}
 
       {/* 数据面认证模式状态栏（deny 明确标为「未配置访问控制」，不与放行混淆） */}
       {authMode && (
@@ -485,15 +491,13 @@ export function VirtualKeysPage(): React.JSX.Element {
       ) : keys.length === 0 ? (
         <EmptyState
           message="尚未签发任何客户端密钥"
-          actionLabel="签发新密钥"
-          onAction={openCreateModal}
         />
       ) : (
         <div className="ag-card" style={{ padding: 0, overflow: 'hidden' }}>
           <div className="ag-toolbar" style={{ padding: '12px 14px 0' }}>
             <input type="search" className="ag-input" style={{ width: 'min(280px, 100%)' }}
               aria-label="查找密钥" placeholder="名称、备注或标识" value={search} onChange={e => setSearch(e.target.value)} />
-            <span className="ag-secondary">{filtered.length} / {keys.length}</span>
+            {search && <span className="ag-secondary">匹配 {filtered.length}</span>}
           </div>
           <div className="ag-table-wrap">
             <table className="ag-table">

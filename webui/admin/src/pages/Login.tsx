@@ -59,7 +59,7 @@ export function LoginPage({
       <form className="ag-login-card" onSubmit={handleSubmit}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <div className="ag-brand-title" style={{ fontSize: 18 }}>
-            <BrandLogo size={26} />
+            <BrandLogo size={34} />
             <span>AgentGateway</span>
           </div>
           {bootstrap && (

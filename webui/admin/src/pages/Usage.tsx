@@ -141,7 +141,7 @@ export function UsagePage({
               onClick={() => void handleProbeBalance()}
               disabled={probingBalance}
             >
-              {probingBalance ? '查询中…' : '查询上游余额'}
+              {probingBalance ? '查询中…' : '查余额'}
             </button>
             <button
               type="button"

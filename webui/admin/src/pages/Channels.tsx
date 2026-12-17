@@ -8,6 +8,7 @@ import {
   EmptyState,
   ErrorBanner,
   PageHeader,
+  StatStrip,
   StatusBadge,
   Switch,
 } from '../components/ui.js';
@@ -216,6 +217,12 @@ export function ChannelsPage(): React.JSX.Element {
       />
 
       <ErrorBanner error={error} onDismiss={() => setError(null)} />
+      {!loading && providers.length > 0 && <StatStrip items={[
+        ['全部渠道', providers.length],
+        ['启用', providers.filter(p => p.enabled && !isProviderAutoDisabled(p.auto_disabled)).length],
+        ['自动暂停', providers.filter(p => isProviderAutoDisabled(p.auto_disabled)).length],
+        ['密钥异常', providers.filter(p => p.credential_health === 'error').length],
+      ]} />}
 
       {feedback && (
         <div
@@ -250,11 +257,6 @@ export function ChannelsPage(): React.JSX.Element {
       ) : providers.length === 0 ? (
         <EmptyState
           message="尚未配置任何上游渠道"
-          actionLabel="新建渠道"
-          onAction={() => {
-            setEditingProvider(null);
-            setModalOpen(true);
-          }}
         />
       ) : (
         <div className="ag-card" style={{ padding: 0, overflow: 'hidden' }}>
@@ -262,7 +264,7 @@ export function ChannelsPage(): React.JSX.Element {
             <input type="search" className="ag-input" style={{ width: 'min(280px, 100%)' }}
               aria-label="查找渠道" placeholder="名称、标识或协议" value={search}
               onChange={e => { setSelectedIds(new Set()); setSearch(e.target.value); }} />
-            <span className="ag-secondary">{filtered.length} / {providers.length}</span>
+            {search && <span className="ag-secondary">匹配 {filtered.length}</span>}
           </div>
           <div className="ag-table-wrap">
             <table className="ag-table">

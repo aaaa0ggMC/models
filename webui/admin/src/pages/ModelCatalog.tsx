@@ -14,6 +14,7 @@ import {
   EmptyState,
   ErrorBanner,
   PageHeader,
+  StatStrip,
   StatusBadge,
   Switch,
   useSimulatedProgress,
@@ -313,6 +314,11 @@ export function ModelCatalogPage({
       />
 
       <ErrorBanner error={error} onDismiss={() => setError(null)} />
+      {!loading && entries.length > 0 && <StatStrip items={[
+        ['目录条目', entries.length], ['已开放', entries.filter(e => e.exposed).length],
+        ['模态', new Set(entries.map(e => e.modality)).size],
+        ['接入路径', new Set(entries.map(e => e.access_path)).size],
+      ]} />}
 
       {syncMessage && (
         <div
@@ -374,7 +380,7 @@ export function ModelCatalogPage({
             ))}
           </select>
         </div>
-        <span className="ag-secondary ag-tabular">共 {filtered.length} 条记录</span>
+        {(search || modalityFilter) && <span className="ag-secondary">匹配 {filtered.length}</span>}
       </div>
 
       {loading ? (

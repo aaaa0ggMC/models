@@ -178,6 +178,14 @@ export function PageHeader({
 /**
  * 空状态（97 §5 #9：严格「一句话 + 一个主操作」，请求在飞时绝不渲染）。
  */
+export function StatStrip({ items }: { items: [string, number][] }) {
+  return <dl className="ag-summary">
+    {items.map(([label, value]) => <div key={label}>
+      <dt>{label}</dt><dd>{value.toLocaleString()}</dd>
+    </div>)}
+  </dl>;
+}
+
 export function EmptyState({
   message,
   actionLabel,

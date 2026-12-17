@@ -1,10 +1,9 @@
+import { DAY_MS, heatmapRange, UsageHeatmap } from '../components/UsageHeatmap.js';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { adminApi, ApiRequestError, type ActionableError } from '../api/client.js';
 import { isProviderAutoDisabled } from '../api/model-availability.js';
 import type {
   AliasRuleDto,
-  BootstrapResponse,
-  MaskedCredential,
   ProviderConfig,
   UsageDashboardResponse,
   UsageTimeseriesResponse,
@@ -40,10 +39,8 @@ function computeDelta(curr: number, prev: number): number | null {
 
 export function OverviewPage({
   query,
-  bootstrap,
 }: {
   query: URLSearchParams;
-  bootstrap: BootstrapResponse | null;
 }): React.JSX.Element {
   const rawRange = query.get('range');
   const range: OverviewRangeKey =
@@ -55,6 +52,7 @@ export function OverviewPage({
 
   const [usage, setUsage] = useState<UsageDashboardResponse | null>(null);
   const [prevUsage, setPrevUsage] = useState<UsageDashboardResponse | null>(null);
+  const [daily, setDaily] = useState<UsageTimeseriesResponse | null>();
   const [timeseries, setTimeseries] = useState<UsageTimeseriesResponse | null>(null);
   const [providers, setProviders] = useState<ProviderConfig[]>([]);
   const [aliases, setAliases] = useState<AliasRuleDto[]>([]);
@@ -71,6 +69,10 @@ export function OverviewPage({
 
       const spec = RANGE_SPECS[range];
       const now = Date.now();
+      const dailyRange = heatmapRange(now);
+      const dailyRequest = adminApi.getUsageTimeseries(dailyRange.fromTs, dailyRange.toTs, DAY_MS, signal)
+        .then(result => { if (!signal.aborted) setDaily(result); })
+        .catch(() => { if (!signal.aborted) setDaily(null); });
       const fromTs = now - spec.durationMs;
       const prevFromTs = fromTs - spec.durationMs;
 
@@ -99,6 +101,7 @@ export function OverviewPage({
             : { category: '加载失败', message: err instanceof Error ? err.message : '加载失败' },
         );
       } finally {
+        await dailyRequest;
         if (!signal.aborted) {
           setLoading(false);
           setRefreshing(false);
@@ -135,9 +138,6 @@ export function OverviewPage({
   const autoDisabledChannels = providers.filter((p) =>
     isProviderAutoDisabled(p.auto_disabled),
   ).length;
-  const healthyCreds = providers.filter(
-    (p) => p.has_key === true && p.credential_health !== 'error',
-  ).length;
   const errorCreds = providers.filter((p) => p.credential_health === 'error').length;
   const activeVks = virtualKeys?.filter((k) => k.status === 'active').length ?? '—';
 
@@ -148,7 +148,6 @@ export function OverviewPage({
         helpSection="overview"
         actions={
           <>
-            {refreshing && <StatusBadge tone="neutral">刷新中</StatusBadge>}
             <SegmentedControl
               value={range}
               options={[
@@ -164,17 +163,26 @@ export function OverviewPage({
               onClick={() => void loadData(true)}
               disabled={loading || refreshing}
             >
-              刷新
+              {refreshing ? '刷新中' : '刷新'}
             </button>
           </>
         }
       />
 
-      <ErrorBanner error={error} onRetry={() => void loadData(false)} />
+      <ErrorBanner error={error} onDismiss={() => setError(null)} />
+
+      {usage && <div className="ag-ops">
+        <StatusBadge tone={autoDisabledChannels || errorCreds ? 'warning' : 'success'}>
+          {autoDisabledChannels || errorCreds ? '待处理' : '运行正常'}
+        </StatusBadge>
+        <button onClick={() => navigate('channels')}>启用渠道 <b>{enabledChannels}/{providers.length}</b></button>
+        <button onClick={() => navigate('keys')}>活跃密钥 <b>{activeVks}</b></button>
+        <button onClick={() => navigate('aliases')}>别名规则 <b>{aliases.length}</b></button>
+      </div>}
 
       {/* 1. 四张 KPI 统计卡（区间费用 / 请求数 / Token / 未定价请求，97 §2.1 #1） */}
       {loading && !usage ? (
-        <div className="ag-grid-4 ag-stat-strip">
+        <div className="ag-grid-4 ag-bento">
           {[0, 1, 2, 3].map((i) => (
             <div key={i} className="ag-stat-card">
               <div className="ag-skeleton" style={{ width: '45%', height: 14 }} />
@@ -184,7 +192,7 @@ export function OverviewPage({
           ))}
         </div>
       ) : (
-        <div className="ag-grid-4 ag-stat-strip">
+        <div className="ag-grid-4 ag-bento">
           <div className="ag-stat-card">
             <div className="ag-stat-top">
               <span className="ag-stat-label">区间费用</span>
@@ -246,11 +254,8 @@ export function OverviewPage({
           <div className="ag-stat-card">
             <div className="ag-stat-top">
               <span className="ag-stat-label">未定价请求</span>
-              {(currSummary?.unpriced_count ?? 0) > 0 ? (
-                <StatusBadge tone="warning">待核对</StatusBadge>
-              ) : (
-                <StatusBadge tone="success">全量定价</StatusBadge>
-              )}
+              <DeltaBadge deltaRatio={computeDelta(currSummary?.unpriced_count ?? 0,
+                prevSummary?.unpriced_count ?? 0)} metricKind="cost" />
             </div>
             <div className="ag-stat-value">{formatInt(currSummary?.unpriced_count)}</div>
             <div className="ag-stat-bottom">
@@ -263,6 +268,8 @@ export function OverviewPage({
         </div>
       )}
 
+      {daily === null ? <div className="ag-card">热力图加载失败</div> : <UsageHeatmap data={daily ?? null} />}
+
       {/* 2. 成本与请求量两条时序趋势（点击下钻到带同一时间筛选的用量页，97 §3.3） */}
       <div className="ag-grid-2">
         <TimeSeriesChart
@@ -272,7 +279,6 @@ export function OverviewPage({
           valueOf={(b) => Math.max(b.cash_total, b.as_api_total)}
           formatValue={(v) => formatUsd(v)}
           unitLabel="USD"
-          onDrillDown={() => navigate('usage', { range })}
         />
         <TimeSeriesChart
           title="请求量趋势"
@@ -331,138 +337,12 @@ export function OverviewPage({
         />
       </div>
 
-      {/* 4. 系统状态与已知缺口说明卡（97 §2.1 #1 & §3.4） */}
-      <div className="ag-grid-2">
-        <div className="ag-card">
-          <div className="ag-card-header">
-            <h3 className="ag-card-title">系统运行状态</h3>
-            <button
-              type="button"
-              className="ag-btn ag-btn-sm"
-              onClick={() => navigate('channels')}
-            >
-              管理渠道 →
-            </button>
-          </div>
-          <div className="ag-grid-2" style={{ gap: 12 }}>
-            <div
-              style={{
-                padding: 14,
-                borderRadius: 'var(--ag-radius-sm)',
-                background: 'var(--ag-surface-raised)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-              }}
-            >
-              <span>启用渠道</span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <strong className="ag-tabular">
-                  {enabledChannels} / {providers.length}
-                </strong>
-                {autoDisabledChannels > 0 && (
-                  <StatusBadge tone="danger">{autoDisabledChannels} 暂停</StatusBadge>
-                )}
-              </div>
-            </div>
-
-            <div
-              style={{
-                padding: 14,
-                borderRadius: 'var(--ag-radius-sm)',
-                background: 'var(--ag-surface-raised)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-              }}
-            >
-              <span>渠道密钥</span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <strong className="ag-tabular">
-                  {healthyCreds} / {providers.length}
-                </strong>
-                {errorCreds > 0 ? (
-                  <StatusBadge tone="danger">{errorCreds} 异常</StatusBadge>
-                ) : (
-                  <StatusBadge tone="success">正常</StatusBadge>
-                )}
-              </div>
-            </div>
-
-            <div
-              style={{
-                padding: 14,
-                borderRadius: 'var(--ag-radius-sm)',
-                background: 'var(--ag-surface-raised)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-              }}
-            >
-              <span>路由与客户端密钥</span>
-              <span className="ag-tabular">
-                <strong>{aliases.length}</strong> 条别名 · <strong>{activeVks}</strong> 把密钥
-              </span>
-            </div>
-
-            <div
-              style={{
-                padding: 14,
-                borderRadius: 'var(--ag-radius-sm)',
-                background: 'var(--ag-surface-raised)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-              }}
-            >
-              <span>密钥存储</span>
-              {bootstrap?.storage_unlocked !== false ? (
-                <StatusBadge tone="success">已解锁</StatusBadge>
-              ) : (
-                <StatusBadge tone="warning">未解锁</StatusBadge>
-              )}
-            </div>
-          </div>
+      {(autoDisabledChannels > 0 || errorCreds > 0) && (
+        <div className="ag-card ag-card-header">
+          <strong>待处理</strong>
+          <span>渠道暂停 {autoDisabledChannels} · 密钥异常 {errorCreds}</span>
         </div>
-
-        {/* 97 §3.4：后端尚未记录的维度放说明卡，绝不造假 0% */}
-        <div className="ag-card">
-          <div className="ag-card-header">
-            <h3 className="ag-card-title">观测维度说明</h3>
-            <a className="ag-help-link" href={helpHref('limitations')}>
-              完整缺口清单 →
-            </a>
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                padding: '10px 12px',
-                borderRadius: 'var(--ag-radius-sm)',
-                border: '1px solid var(--ag-border)',
-              }}
-            >
-              <span>延迟分位与错误率时序</span>
-              <StatusBadge tone="neutral">未采集单次耗时与状态码</StatusBadge>
-            </div>
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                padding: '10px 12px',
-                borderRadius: 'var(--ag-radius-sm)',
-                border: '1px solid var(--ag-border)',
-              }}
-            >
-              <span>缓存命中率与分流轨迹</span>
-              <StatusBadge tone="neutral">待计量层拆分缓存读写桶</StatusBadge>
-            </div>
-          </div>
-        </div>
-      </div>
+      )}
     </div>
   );
 }

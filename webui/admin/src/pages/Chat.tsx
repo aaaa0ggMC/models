@@ -496,19 +496,6 @@ export function ChatPage(): React.JSX.Element {
                 清空
               </button>
             )}
-            <button
-              type="button"
-              className={`ag-btn ag-btn-sm ag-icon-btn${showRightPanel ? ' is-active' : ''}`}
-              onClick={() => setShowRightPanel((v) => !v)}
-              aria-label={showRightPanel ? '收起运行设置' : '展开运行设置'}
-              title={showRightPanel ? '收起运行设置' : '展开运行设置'}
-            >
-              <span className="ag-hamburger" aria-hidden="true">
-                <span className="ag-hamburger-line" />
-                <span className="ag-hamburger-line" />
-                <span className="ag-hamburger-line" />
-              </span>
-            </button>
           </div>
         </div>
 
@@ -622,12 +609,16 @@ export function ChatPage(): React.JSX.Element {
               placeholder="输入管理指令…"
               onChange={(e) => setInputText(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                   e.preventDefault();
                   void sendTurn(inputText);
                 }
               }}
             />
+            <button type="button" className="ag-btn ag-btn-sm" aria-expanded={showRightPanel}
+              onClick={() => setShowRightPanel(v => !v)} title="运行设置">
+              参数
+            </button>
             {sending ? (
               <button
                 type="button"
@@ -851,9 +842,9 @@ function TurnView({
           alignSelf: 'flex-end',
           maxWidth: '78%',
           padding: '10px 16px',
-          borderRadius: 'var(--ag-radius-md)',
-          background: 'var(--ag-accent-subtle)',
-          border: '1px solid var(--ag-accent-border)',
+          borderRadius: '18px 18px 5px 18px',
+          background: 'var(--ag-surface-raised)',
+          overflowWrap: 'anywhere',
           color: 'var(--ag-text)',
         }}
       >

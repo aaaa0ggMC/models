@@ -13,6 +13,7 @@ export function Sparkline({
   values: readonly number[];
   color?: string;
 }): React.JSX.Element {
+  const gradient = React.useId();
   const width = 96;
   const height = 28;
   if (values.length === 0) {
@@ -27,6 +28,10 @@ export function Sparkline({
 
   return (
     <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} aria-hidden="true">
+      <defs><linearGradient id={gradient} x2="0" y2="1">
+        <stop stopColor={color} stopOpacity=".26"/><stop offset="1" stopColor={color} stopOpacity="0"/>
+      </linearGradient></defs>
+      <polygon points={`2,28 ${pts.join(' ')} 94,28`} fill={`url(#${gradient})`} />
       <polyline
         fill="none"
         stroke={color}
@@ -64,6 +69,7 @@ export function TimeSeriesChart({
   unitLabel?: string;
   onDrillDown?: () => void;
 }): React.JSX.Element {
+  const gradient = React.useId();
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
   if (!available) {
@@ -100,7 +106,8 @@ export function TimeSeriesChart({
 
   const barCount = Math.max(1, buckets.length);
   const slotW = plotW / barCount;
-  const barW = Math.max(3, Math.min(22, slotW * 0.66));
+  const baseline = padTop + plotH;
+  const points = values.map((v, i) => `${padLeft + (i + .5) * slotW},${baseline - v / (peak || 1) * plotH}`).join(' ');
 
   const activeIdx = hoverIdx !== null && hoverIdx < buckets.length ? hoverIdx : null;
   const activeBucket = activeIdx !== null ? buckets[activeIdx] : undefined;
@@ -153,10 +160,18 @@ export function TimeSeriesChart({
             stroke="var(--ag-border-strong)"
           />
 
+          <defs><linearGradient id={gradient} x2="0" y2="1">
+            <stop stopColor="var(--ag-accent)" stopOpacity=".24"/>
+            <stop offset="1" stopColor="var(--ag-accent)" stopOpacity=".01"/>
+          </linearGradient></defs>
+          {points && <>
+            <polygon fill={`url(#${gradient})`} points={`${padLeft + slotW / 2},${baseline} ${points} ${padLeft + plotW - slotW / 2},${baseline}`} />
+            <polyline fill="none" stroke="var(--ag-accent)" strokeWidth="2.5" strokeLinejoin="round" points={points} />
+          </>}
           {buckets.map((b, i) => {
             const v = values[i] ?? 0;
             const h = peak <= 0 ? 0 : (v / peak) * plotH;
-            const x = padLeft + i * slotW + (slotW - barW) / 2;
+            const x = padLeft + (i + .5) * slotW;
             const y = padTop + plotH - h;
             const isHover = activeIdx === i;
             return (
@@ -170,25 +185,17 @@ export function TimeSeriesChart({
                 />
                 {isHover && (
                   <line
-                    x1={x + barW / 2}
+                    x1={x}
                     y1={padTop}
-                    x2={x + barW / 2}
+                    x2={x}
                     y2={padTop + plotH}
                     stroke="var(--ag-accent-border)"
                     strokeWidth="1"
                     strokeDasharray="2 2"
                   />
                 )}
-                <rect
-                  className="ag-chart-bar"
-                  x={x}
-                  y={v > 0 ? Math.min(y, padTop + plotH - 2) : padTop + plotH - 1}
-                  width={barW}
-                  height={v > 0 ? Math.max(2, h) : 1}
-                  rx="2"
-                  fill={isHover ? 'var(--ag-accent-hover)' : 'var(--ag-accent)'}
-                  opacity={v > 0 ? (isHover ? 1 : 0.82) : isHover ? 0.55 : 0.22}
-                />
+                {(isHover || i === buckets.length - 1) && <circle cx={x} cy={y} r={isHover ? 5 : 3.5}
+                  fill="var(--ag-accent)" stroke="var(--ag-surface)" strokeWidth="2" />}
               </g>
             );
           })}

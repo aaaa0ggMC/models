@@ -286,8 +286,6 @@ export function AliasesPage(): React.JSX.Element {
       ) : rules.length === 0 ? (
         <EmptyState
           message="尚未定义任何模型别名规则"
-          actionLabel="新建规则"
-          onAction={() => openModal()}
         />
       ) : (
         <div className="ag-card" style={{ padding: 0, overflow: 'hidden' }}>

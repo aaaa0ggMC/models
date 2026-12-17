@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { adminApi, setOnUnauthorized, type ActionableError } from './api/client.js';
 import type { BootstrapResponse } from './api/types.js';
-import { BrandLogo, SegmentedControl, StatusBadge } from './components/ui.js';
+import { BrandLogo } from './components/ui.js';
 import { CommandMenu, destinations, NavIcon } from './components/Workbench.js';
 import { AliasesPage } from './pages/Aliases.js';
 import { ChannelsPage } from './pages/Channels.js';
@@ -18,12 +18,14 @@ import { SystemPage } from './pages/System.js';
 import { UsagePage } from './pages/Usage.js';
 import { VirtualKeysPage } from './pages/VirtualKeys.js';
 import { buildHref, NAV_TREE, useRouter } from './router.js';
-import { type ThemeMode, useTheme } from './theme.js';
+import { useTheme } from './theme.js';
 import { readAccessTokenFromSearch, urlWithoutAccessToken } from './url-token.js';
 
 export function App(): React.JSX.Element {
   const { route, query } = useRouter();
-  const { mode, resolved, setMode } = useTheme();
+  const workspace = React.useRef<HTMLDivElement>(null);
+  useEffect(() => { workspace.current?.scrollTo(0, 0); }, [route]);
+  const { resolved, setMode } = useTheme();
   const current = destinations.find(item => item.id === route);
   const [compact, setCompact] = useState(() => {
     try { return localStorage.getItem('ag_admin_compact') === '1'; } catch { return false; }
@@ -146,41 +148,6 @@ export function App(): React.JSX.Element {
 
   return (
     <div className={`ag-shell${compact ? ' is-compact' : ''}`}>
-      <header className="ag-mobile-topbar ag-workbar">
-        <button type="button" className="ag-btn ag-btn-sm ag-toggle-nav" aria-expanded={!compact}
-          aria-label={compact ? '展开导航' : '收起导航'} onClick={toggleNav}>
-          <svg width="16" height="16" viewBox="0 0 16 16" stroke="currentColor" fill="none" aria-hidden="true">
-            <rect x="1" y="2" width="14" height="12" rx="2"/><path d="M6 2v12"/>
-          </svg>
-        </button>
-        <div className="ag-mobile-topbar-left">
-          <button
-            type="button"
-            className="ag-btn ag-btn-sm ag-icon-btn ag-mobile-menu-btn"
-            aria-label="打开导航"
-            aria-expanded={mobileNavOpen}
-            onClick={() => setMobileNavOpen(true)}
-          >
-            <span className="ag-hamburger" aria-hidden="true">
-              <span className="ag-hamburger-line" />
-              <span className="ag-hamburger-line" />
-              <span className="ag-hamburger-line" />
-            </span>
-          </button>
-        </div>
-        <div className="ag-crumb"><span>{current?.group} / </span>{current?.label}</div>
-        <CommandMenu />
-        <button type="button" className="ag-btn ag-btn-sm" aria-label="切换明暗"
-          onClick={() => setMode(resolved === 'dark' ? 'light' : 'dark')}>
-          {resolved === 'dark' ? '亮' : '暗'}
-        </button>
-        <a href={buildHref('system')} aria-label="存储状态">
-          <StatusBadge tone={bootstrap?.storage_unlocked ? 'success' : 'warning'}>
-            {bootstrap?.storage_unlocked ? '已解锁' : '未解锁'}
-          </StatusBadge>
-        </a>
-      </header>
-
       {mobileNavOpen && (
         <div
           className="ag-sidebar-backdrop"
@@ -256,25 +223,6 @@ export function App(): React.JSX.Element {
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
-            }}
-          >
-            <span className="ag-secondary">外观</span>
-            <SegmentedControl<ThemeMode>
-              value={mode}
-              options={[
-                { value: 'light', label: '亮' },
-                { value: 'dark', label: '暗' },
-                { value: 'system', label: '自动' },
-              ]}
-              onChange={setMode}
-            />
-          </div>
-
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
               gap: 8,
             }}
           >
@@ -292,23 +240,56 @@ export function App(): React.JSX.Element {
         </div>
       </aside>
 
-      <main className="ag-main">
-        <div key={route} className="ag-page-enter">
-          {route === 'overview' && <OverviewPage query={query} bootstrap={bootstrap} />}
-          {route === 'chat' && <ChatPage />}
-          {route === 'channels' && <ChannelsPage />}
-          {route === 'balances' && <ProviderBalancesPage />}
-          {route === 'keys' && <VirtualKeysPage />}
-          {route === 'aliases' && <AliasesPage />}
-          {route === 'catalog' && <ModelCatalogPage query={query} />}
-          {route === 'routing' && <RoutingEnginePage />}
-          {route === 'usage' && <UsagePage query={query} />}
-          {route === 'plugins' && <PluginsPage />}
-          {route === 'settings' && <SettingsPage />}
-          {route === 'system' && <SystemPage />}
-          {route === 'help' && <HelpPage query={query} />}
-        </div>
-      </main>
+      <div className="ag-workspace" ref={workspace}>
+        <header className="ag-mobile-topbar ag-workbar">
+          <button type="button" className="ag-btn ag-btn-sm ag-toggle-nav" aria-expanded={!compact}
+            aria-label={compact ? '展开导航' : '收起导航'} onClick={toggleNav}>
+            <svg width="16" height="16" viewBox="0 0 16 16" stroke="currentColor" fill="none" aria-hidden="true">
+              <rect x="1" y="2" width="14" height="12" rx="2"/><path d="M6 2v12"/>
+            </svg>
+          </button>
+          <div className="ag-mobile-topbar-left">
+            <button
+              type="button"
+              className="ag-btn ag-btn-sm ag-icon-btn ag-mobile-menu-btn"
+              aria-label="打开导航"
+              aria-expanded={mobileNavOpen}
+              onClick={() => setMobileNavOpen(true)}
+            >
+              <span className="ag-hamburger" aria-hidden="true">
+                <span className="ag-hamburger-line" />
+                <span className="ag-hamburger-line" />
+                <span className="ag-hamburger-line" />
+              </span>
+            </button>
+          </div>
+          <div className="ag-crumb">{current?.group}</div>
+          <CommandMenu />
+          <button type="button" className="ag-btn ag-btn-sm" aria-label="切换明暗"
+            onClick={() => setMode(resolved === 'dark' ? 'light' : 'dark')}>
+            <svg width="17" height="17" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.7" fill="none" aria-hidden="true">
+              {resolved === 'dark' ? <><circle cx="12" cy="12" r="4"/><path d="M12 1v4m0 14v4M1 12h4m14 0h4M4 4l3 3m10 10 3 3M4 20l3-3M17 7l3-3"/></> : <path d="M21 14A10 10 0 0 1 10 3a9 9 0 1 0 11 11Z"/>}
+            </svg>
+          </button>
+        </header>
+        <main className="ag-main">
+          <div key={route} className="ag-page-enter">
+            {route === 'overview' && <OverviewPage query={query} />}
+            {route === 'chat' && <ChatPage />}
+            {route === 'channels' && <ChannelsPage />}
+            {route === 'balances' && <ProviderBalancesPage />}
+            {route === 'keys' && <VirtualKeysPage />}
+            {route === 'aliases' && <AliasesPage />}
+            {route === 'catalog' && <ModelCatalogPage query={query} />}
+            {route === 'routing' && <RoutingEnginePage />}
+            {route === 'usage' && <UsagePage query={query} />}
+            {route === 'plugins' && <PluginsPage />}
+            {route === 'settings' && <SettingsPage />}
+            {route === 'system' && <SystemPage />}
+            {route === 'help' && <HelpPage query={query} />}
+          </div>
+        </main>
+      </div>
     </div>
   );
 }

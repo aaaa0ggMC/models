@@ -85,12 +85,16 @@ export function CommandMenu() {
             }
           }} />
         <div id="ag-options" role="listbox" aria-label="匹配结果">
-          {commands.map((item, i) => <button key={item.id} id={`ag-option-${i}`} tabIndex={-1}
+          {commands.map((item, i) => <React.Fragment key={item.id}>
+            {commands[i - 1]?.group !== item.group && <div className="ag-command-group" role="presentation">{item.group}</div>}
+            <button id={`ag-option-${i}`} tabIndex={-1}
             role="option" aria-selected={index === i} onClick={() => choose(i)}>
-            {item.label}<small>{item.group}</small>
-          </button>)}
+            {item.label}{index === i && <kbd>↵</kbd>}
+            </button>
+          </React.Fragment>)}
           {!commands.length && <div className="ag-empty">无匹配项</div>}
         </div>
+        <footer><kbd>↑ ↓</kbd> 选择　<kbd>Enter</kbd> 打开　<kbd>Esc</kbd> 关闭</footer>
       </div>
     </dialog>
   </>;

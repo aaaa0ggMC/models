@@ -11,6 +11,7 @@ import {
   ErrorBanner,
   Modal,
   PageHeader,
+  StatStrip,
   StatusBadge,
   useSimulatedProgress,
 } from '../components/ui.js';
@@ -45,36 +46,25 @@ function formatDuration(seconds: number): string {
   return remH > 0 ? `${days}天${remH}h` : `${days}天`;
 }
 
-function formatReset(win?: SubscriptionWindowQuotaDto): string {
-  if (!win) return '';
-  if (win.reset_after_seconds !== undefined && win.reset_after_seconds > 0) {
-    return `${formatDuration(win.reset_after_seconds)}后重置`;
-  }
-  if (win.reset_at !== undefined && win.reset_at > 0) {
-    return new Date(win.reset_at * 1000).toLocaleString('zh-CN', {
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-    });
-  }
-  return '';
+function remainingWindow(win: SubscriptionWindowQuotaDto, fetchedAt: number | undefined, nowSec: number) {
+  const deadline = win.reset_at && win.reset_at > 0 ? win.reset_at
+    : fetchedAt && win.reset_after_seconds !== undefined ? fetchedAt / 1000 + win.reset_after_seconds : undefined;
+  return deadline === undefined ? win.reset_after_seconds : Math.max(0, Math.ceil(deadline - nowSec));
+}
+
+function formatReset(seconds?: number): string {
+  if (seconds === undefined) return '';
+  return seconds > 0 ? `${formatDuration(seconds)} 后重置` : '待更新';
 }
 
 function estimateWindowProjection(
   win: SubscriptionWindowQuotaDto,
   pct: number | undefined,
   defaultWindowSeconds: number,
-  nowSec: number,
+  remSec: number | undefined,
 ): { text: string; warn: boolean } | null {
   if (pct === undefined || pct <= 0 || pct >= 100) return null;
   const winSec = win.limit_window_seconds ?? defaultWindowSeconds;
-  const remSec =
-    win.reset_after_seconds !== undefined
-      ? win.reset_after_seconds
-      : win.reset_at !== undefined && win.reset_at > 0
-        ? Math.max(0, win.reset_at - nowSec)
-        : undefined;
   if (remSec === undefined || remSec <= 0 || remSec >= winSec) return null;
   const elapsedSec = winSec - remSec;
   if (elapsedSec < 60) return null;
@@ -172,8 +162,9 @@ function ProgressBar({ pct }: { pct: number }): React.JSX.Element {
   const clamped = Math.min(100, Math.max(0, pct));
   return (
     <div
+      role="progressbar" aria-label="已用配额" aria-valuenow={clamped}
       style={{
-        height: 7,
+        height: 6,
         borderRadius: 999,
         background: 'var(--ag-border)',
         overflow: 'hidden',
@@ -183,6 +174,7 @@ function ProgressBar({ pct }: { pct: number }): React.JSX.Element {
         style={{
           height: '100%',
           width: `${clamped}%`,
+          transition: 'width 240ms var(--ag-ease)',
           borderRadius: 999,
           background:
             clamped >= 90
@@ -197,10 +189,14 @@ function ProgressBar({ pct }: { pct: number }): React.JSX.Element {
 }
 
 function WindowRow({
+  nowSec,
+  fetchedAt,
   label,
   win,
   defaultWindowSeconds,
 }: {
+  nowSec: number;
+  fetchedAt: number | undefined;
   label: string;
   win?: SubscriptionWindowQuotaDto;
   defaultWindowSeconds: number;
@@ -212,7 +208,8 @@ function WindowRow({
 
   const pct = hasPct ? Math.min(100, Math.max(0, Math.round((win.used_percent ?? 0) * 10) / 10)) : undefined;
   const remPct = pct !== undefined ? Math.max(0, Math.round((100 - pct) * 10) / 10) : undefined;
-  const resetText = formatReset(win);
+  const remaining = remainingWindow(win, fetchedAt, nowSec);
+  const resetText = formatReset(remaining);
   const usdQuota =
     win.used_usd !== undefined && win.limit_usd !== undefined
       ? ` · ${formatUsd(win.used_usd)} / ${formatUsd(win.limit_usd)}`
@@ -221,7 +218,7 @@ function WindowRow({
     win,
     pct,
     defaultWindowSeconds,
-    Math.floor(Date.now() / 1000),
+    remaining,
   );
 
   return (
@@ -288,10 +285,12 @@ function pickPrimaryWindow(
 }
 
 function BalanceBriefCard({
+  nowSec,
   s,
   title,
   onSelect,
 }: {
+  nowSec: number;
   s: ProviderTelemetrySnapshotDto;
   title: string;
   onSelect: () => void;
@@ -301,7 +300,6 @@ function BalanceBriefCard({
   const primaryWin = pickPrimaryWindow(s);
   const cashProjection = estimateCashProjection(s);
   const creditsProjection = estimateCreditsProjection(s, Date.now());
-  const nowSec = Math.floor(Date.now() / 1000);
 
   let briefBody: React.ReactNode = null;
   if (s.quota_status === 'unauthorized') {
@@ -349,6 +347,7 @@ function BalanceBriefCard({
             含赠金 {s.granted_balance.toFixed(2)}
           </div>
         )}
+        {s.credit_usage_pct !== undefined && <ProgressBar pct={s.credit_usage_pct} />}
         {cashProjection ? (
           <div
             className="ag-mono ag-tabular"
@@ -418,12 +417,13 @@ function BalanceBriefCard({
       100,
       Math.max(0, Math.round((primaryWin.win.used_percent ?? 0) * 10) / 10),
     );
-    const resetText = formatReset(primaryWin.win);
+    const remaining = remainingWindow(primaryWin.win, s.fetched_at, nowSec);
+    const resetText = formatReset(remaining);
     const proj = estimateWindowProjection(
       primaryWin.win,
       pct,
       primaryWin.defaultSec,
-      nowSec,
+      remaining,
     );
     briefBody = (
       <div
@@ -446,10 +446,11 @@ function BalanceBriefCard({
         >
           <span className="ag-secondary">{primaryWin.label}配额</span>
           <span className="ag-mono ag-tabular" style={{ fontWeight: 600 }}>
-            已用 {pct}%{resetText ? ` (${resetText})` : ''}
+            已用 {pct}%
           </span>
         </div>
         <ProgressBar pct={pct} />
+        {resetText && <span className="ag-secondary ag-tabular">{resetText}</span>}
         {proj && (
           <div
             className="ag-mono ag-tabular"
@@ -579,6 +580,11 @@ function BalanceBriefCard({
 }
 
 export function ProviderBalancesPage(): React.JSX.Element {
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+  useEffect(() => {
+    const tick = window.setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 30_000);
+    return () => window.clearInterval(tick);
+  }, []);
   const [snapshots, setSnapshots] = useState<Record<string, ProviderTelemetrySnapshotDto>>({});
   const [providers, setProviders] = useState<ProviderConfig[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
@@ -791,6 +797,11 @@ export function ProviderBalancesPage(): React.JSX.Element {
       />
 
       <ErrorBanner error={error} onDismiss={() => setError(null)} />
+      {visibleCards.length > 0 && <StatStrip items={[
+        ['渠道', visibleCards.length], ['有余额数据', visibleCards.filter(s => s.balance !== undefined).length],
+        ['有窗口配额', visibleCards.filter(s => pickPrimaryWindow(s)).length],
+        ['无权限', visibleCards.filter(s => s.quota_status === 'unauthorized').length],
+      ]} />}
 
       {loading || (refreshing && visibleCards.length === 0) ? (
         <div className="ag-card ag-secondary ag-tabular">
@@ -801,8 +812,6 @@ export function ProviderBalancesPage(): React.JSX.Element {
       ) : visibleCards.length === 0 ? (
         <EmptyState
           message="暂无可展示的余额数据"
-          actionLabel="重新探测"
-          onAction={() => void loadData(true)}
         />
       ) : (
         <div
@@ -814,6 +823,7 @@ export function ProviderBalancesPage(): React.JSX.Element {
         >
           {visibleCards.map((s) => (
             <BalanceBriefCard
+              nowSec={nowSec}
               key={s.provider}
               s={s}
               title={providerNameMap.get(s.provider) ?? s.provider}
@@ -1018,6 +1028,7 @@ export function ProviderBalancesPage(): React.JSX.Element {
 
             <div style={{ display: 'grid', gap: 10 }}>
               <WindowRow
+                nowSec={nowSec} fetchedAt={selectedSnapshot.fetched_at}
                 label="5小时窗口"
                 defaultWindowSeconds={5 * 3600}
                 win={
@@ -1029,11 +1040,13 @@ export function ProviderBalancesPage(): React.JSX.Element {
                 }
               />
               <WindowRow
+                nowSec={nowSec} fetchedAt={selectedSnapshot.fetched_at}
                 label="7天窗口"
                 defaultWindowSeconds={7 * 86400}
                 win={selectedSnapshot.windows?.weekly}
               />
               <WindowRow
+                nowSec={nowSec} fetchedAt={selectedSnapshot.fetched_at}
                 label="30天窗口"
                 defaultWindowSeconds={30 * 86400}
                 win={selectedSnapshot.windows?.monthly}
