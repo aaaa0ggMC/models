@@ -16,7 +16,7 @@ import type {
   SettingDto,
   SettingValue,
 } from '../api/types.js';
-import { ConfirmModal, ErrorBanner, Modal, StatusBadge } from '../components/ui.js';
+import { ConfirmModal, CopyButton, ErrorBanner, Modal, StatusBadge } from '../components/ui.js';
 import { MarkdownView } from '../components/MarkdownView.js';
 import { formatDurationMs, formatInt } from '../format.js';
 import { AgentRunPanel } from './AgentRunPanel.js';
@@ -817,7 +817,6 @@ function TurnView({
 }): React.JSX.Element {
   const [thinkingExpanded, setThinkingExpanded] = useState<boolean | null>(null);
   const [expandedToolIds, setExpandedToolIds] = useState<Set<string>>(new Set());
-  const [copiedReply, setCopiedReply] = useState<boolean>(false);
   const [liveElapsedMs, setLiveElapsedMs] = useState<number>(0);
 
   useEffect(() => {
@@ -843,12 +842,6 @@ function TurnView({
     });
   }
 
-  function handleCopyReply() {
-    if (!turn.reply) return;
-    void navigator.clipboard?.writeText(turn.reply);
-    setCopiedReply(true);
-    setTimeout(() => setCopiedReply(false), 1500);
-  }
 
   return (
     <div className="ag-msg-enter" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -907,9 +900,7 @@ function TurnView({
               liveElapsedMs > 0 && <span>耗时 {formatDurationMs(liveElapsedMs)}</span>
             )}
             {turn.reply && (
-              <button type="button" className="ag-btn ag-btn-sm" onClick={handleCopyReply}>
-                {copiedReply ? '已复制' : '复制'}
-              </button>
+              <CopyButton text={turn.reply ?? ''} />
             )}
             {turn.status !== 'streaming' && (
               <button
@@ -1179,13 +1170,7 @@ function TurnView({
                 {sec.plaintext}
               </div>
             </div>
-            <button
-              type="button"
-              className="ag-btn ag-btn-sm"
-              onClick={() => void navigator.clipboard?.writeText(sec.plaintext)}
-            >
-              复制明文
-            </button>
+            <CopyButton text={sec.plaintext} label="复制明文" />
           </div>
         ))}
 

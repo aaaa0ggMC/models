@@ -349,8 +349,9 @@ export function ModelCatalogPage({
           flexWrap: 'wrap',
         }}
       >
-        <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+        <div className="ag-toolbar">
           <input
+            type="search" aria-label="查找模型"
             className="ag-input"
             style={{ width: 260 }}
             value={search}

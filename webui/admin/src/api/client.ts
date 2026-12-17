@@ -89,6 +89,13 @@ export function classifyErrorCode(
   detail?: string,
 ): ActionableError {
   switch (code as ProviderModelsErrorCode | string) {
+    case 'invalid_json':
+    case 'invalid_provider':
+    case 'invalid_virtual_key':
+    case 'invalid_plugin':
+      return { category: '数据格式错误', message, detail };
+    case 'payload_too_large':
+      return { category: '请缩小提交内容', message, detail };
     case 'unauthorized':
       return {
         category: '认证失效',
@@ -164,6 +171,19 @@ export class ApiRequestError extends Error {
   }
 }
 
+// Only the session that sent the request may be expired by its response.
+async function adminFetch(url: string, init: RequestInit, allowUnauthorized = false) {
+  const sent = sessionToken;
+  const headers = new Headers(init.headers);
+  if (sent) headers.set('authorization', `Bearer ${sent}`);
+  const res = await fetch(url, { ...init, headers });
+  if (res.status === 401 && !allowUnauthorized && sent === sessionToken) {
+    setSessionToken(null);
+    onUnauthorizedCallback?.();
+  }
+  return res;
+}
+
 async function requestJson<T>(
   path: string,
   init?: RequestInit & { allowUnauthorized?: boolean },
@@ -172,21 +192,13 @@ async function requestJson<T>(
     accept: 'application/json',
     ...(init?.body !== undefined ? { 'content-type': 'application/json' } : {}),
   };
-  if (sessionToken) {
-    headers['authorization'] = `Bearer ${sessionToken}`;
-  }
-  const res = await fetch(`/admin/api/${path}`, {
+  const res = await adminFetch(`/admin/api/${path}`, {
     ...init,
     headers: {
       ...headers,
       ...(init?.headers as Record<string, string> | undefined),
     },
-  });
-
-  if (res.status === 401 && !init?.allowUnauthorized) {
-    sessionToken = null;
-    onUnauthorizedCallback?.();
-  }
+  }, init?.allowUnauthorized);
 
   const text = await res.text();
   let parsed: unknown = {};
@@ -308,8 +320,7 @@ export const adminApi = {
     checked_at: number;
   }> {
     const headers: Record<string, string> = { accept: 'application/json' };
-    if (sessionToken) headers['authorization'] = `Bearer ${sessionToken}`;
-    const res = await fetch(`/admin/api/providers/${encodeURIComponent(id)}/test`, {
+    const res = await adminFetch(`/admin/api/providers/${encodeURIComponent(id)}/test`, {
       method: 'POST',
       headers,
     });
@@ -334,8 +345,7 @@ export const adminApi = {
       accept: 'application/json',
       'content-type': 'application/json',
     };
-    if (sessionToken) headers['authorization'] = `Bearer ${sessionToken}`;
-    const res = await fetch('/admin/api/provider-models', {
+    const res = await adminFetch('/admin/api/provider-models', {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
@@ -405,31 +415,31 @@ export const adminApi = {
   },
 
   // ---- 用量与余额 ----
-  getUsageDashboard(fromTs?: number, toTs?: number): Promise<UsageDashboardResponse> {
+  getUsageDashboard(fromTs?: number, toTs?: number, signal?: AbortSignal): Promise<UsageDashboardResponse> {
     const sp = new URLSearchParams();
     if (fromTs !== undefined) sp.set('from_ts', String(fromTs));
     if (toTs !== undefined) sp.set('to_ts', String(toTs));
     const qs = sp.toString();
-    return requestJson(`usage${qs ? `?${qs}` : ''}`);
+    return requestJson(`usage${qs ? `?${qs}` : ''}`, { signal });
   },
 
   getUsageTimeseries(
     fromTs?: number,
     toTs?: number,
     bucketMs?: number,
+    signal?: AbortSignal,
   ): Promise<UsageTimeseriesResponse> {
     const sp = new URLSearchParams();
     if (fromTs !== undefined) sp.set('from_ts', String(fromTs));
     if (toTs !== undefined) sp.set('to_ts', String(toTs));
     if (bucketMs !== undefined) sp.set('bucket_ms', String(bucketMs));
     const qs = sp.toString();
-    return requestJson(`usage/timeseries${qs ? `?${qs}` : ''}`);
+    return requestJson(`usage/timeseries${qs ? `?${qs}` : ''}`, { signal });
   },
 
   async probeBalance(): Promise<BalanceProbeResponse> {
     const headers: Record<string, string> = { accept: 'application/json' };
-    if (sessionToken) headers['authorization'] = `Bearer ${sessionToken}`;
-    const res = await fetch('/admin/api/balance/probe', { method: 'POST', headers });
+    const res = await adminFetch('/admin/api/balance/probe', { method: 'POST', headers });
     return (await res.json()) as BalanceProbeResponse;
   },
 
@@ -438,8 +448,25 @@ export const adminApi = {
     return requestJson('auth-mode');
   },
 
-  listVirtualKeys(): Promise<Page<VirtualKeyDto>> {
-    return requestJson('virtual-keys');
+  async listVirtualKeys(signal?: AbortSignal): Promise<Page<VirtualKeyDto>> {
+    const items: VirtualKeyDto[] = [];
+    const sent = sessionToken;
+    let total = 0;
+    do {
+      const page = await requestJson<Page<VirtualKeyDto>>(
+        `virtual-keys?limit=1000&offset=${items.length}`, { signal },
+      );
+      if (sent !== sessionToken || (items.length && total !== page.total) ||
+          (page.items.length === 0 && items.length < page.total)) {
+        throw new Error('密钥列表已变更，请刷新');
+      }
+      items.push(...page.items);
+      total = page.total;
+    } while (items.length < total);
+    if (new Set(items.map(item => item.key_id)).size !== total) {
+      throw new Error('密钥列表已变更，请刷新');
+    }
+    return { items, total, limit: items.length, offset: 0 };
   },
 
   createVirtualKey(
@@ -563,19 +590,12 @@ export const adminApi = {
       'content-type': 'application/json',
       accept: 'text/event-stream, application/json',
     };
-    if (sessionToken) headers['authorization'] = `Bearer ${sessionToken}`;
-
-    const res = await fetch('/admin/api/chat', {
+    const res = await adminFetch('/admin/api/chat', {
       method: 'POST',
       headers,
       body: JSON.stringify(input),
       signal: handlers?.signal,
     });
-
-    if (res.status === 401) {
-      sessionToken = null;
-      onUnauthorizedCallback?.();
-    }
 
     const contentType = res.headers.get('content-type') ?? '';
     if (!res.ok || !contentType.includes('text/event-stream')) {

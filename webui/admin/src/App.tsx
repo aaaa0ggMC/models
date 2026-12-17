@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { adminApi, setOnUnauthorized, type ActionableError } from './api/client.js';
 import type { BootstrapResponse } from './api/types.js';
 import { BrandLogo, SegmentedControl, StatusBadge } from './components/ui.js';
+import { CommandMenu, destinations, NavIcon } from './components/Workbench.js';
 import { AliasesPage } from './pages/Aliases.js';
 import { ChannelsPage } from './pages/Channels.js';
 import { ChatPage } from './pages/Chat.js';
@@ -22,7 +23,15 @@ import { readAccessTokenFromSearch, urlWithoutAccessToken } from './url-token.js
 
 export function App(): React.JSX.Element {
   const { route, query } = useRouter();
-  const { mode, setMode } = useTheme();
+  const { mode, resolved, setMode } = useTheme();
+  const current = destinations.find(item => item.id === route);
+  const [compact, setCompact] = useState(() => {
+    try { return localStorage.getItem('ag_admin_compact') === '1'; } catch { return false; }
+  });
+  function toggleNav() {
+    setCompact(!compact);
+    try { localStorage.setItem('ag_admin_compact', compact ? '0' : '1'); } catch { /* 仅本次生效 */ }
+  }
 
   const [bootstrap, setBootstrap] = useState<BootstrapResponse | null>(null);
   const [authenticated, setAuthenticated] = useState<boolean>(false);
@@ -79,16 +88,12 @@ export function App(): React.JSX.Element {
     const fromUrl = readAccessTokenFromSearch(window.location.search);
     if (fromUrl === null) return;
     urlLoginTried.current = true;
+    const { pathname, hash, search } = window.location;
+    window.history.replaceState(null, '', urlWithoutAccessToken(pathname, hash, search));
     void (async () => {
       try {
         const res = await adminApi.login({ access_token: fromUrl });
         if (!res.ok) throw new Error(res.error ?? '登录未通过');
-        const { pathname, hash } = window.location;
-        window.history.replaceState(
-          null,
-          '',
-          urlWithoutAccessToken(pathname, hash, window.location.search),
-        );
         setAuthenticated(true);
         void checkBootstrap();
       } catch (err) {
@@ -102,7 +107,12 @@ export function App(): React.JSX.Element {
   }, [bootstrapping, authenticated, checkBootstrap]);
 
   async function handleLogout() {
-    await adminApi.logout();
+    try {
+      await adminApi.logout();
+    } catch {
+      setUrlLoginError({ category: '本地已退出', message: '服务端退出未确认' });
+    }
+    setMobileNavOpen(false);
     setAuthenticated(false);
   }
 
@@ -126,6 +136,7 @@ export function App(): React.JSX.Element {
         bootstrap={bootstrap}
         urlLoginError={urlLoginError}
         onLoggedIn={() => {
+          setUrlLoginError(null);
           setAuthenticated(true);
           void checkBootstrap();
         }}
@@ -134,8 +145,14 @@ export function App(): React.JSX.Element {
   }
 
   return (
-    <div className="ag-shell">
-      <header className="ag-mobile-topbar">
+    <div className={`ag-shell${compact ? ' is-compact' : ''}`}>
+      <header className="ag-mobile-topbar ag-workbar">
+        <button type="button" className="ag-btn ag-btn-sm ag-toggle-nav" aria-expanded={!compact}
+          aria-label={compact ? '展开导航' : '收起导航'} onClick={toggleNav}>
+          <svg width="16" height="16" viewBox="0 0 16 16" stroke="currentColor" fill="none" aria-hidden="true">
+            <rect x="1" y="2" width="14" height="12" rx="2"/><path d="M6 2v12"/>
+          </svg>
+        </button>
         <div className="ag-mobile-topbar-left">
           <button
             type="button"
@@ -150,14 +167,18 @@ export function App(): React.JSX.Element {
               <span className="ag-hamburger-line" />
             </span>
           </button>
-          <a href={buildHref('overview')} className="ag-mobile-brand">
-            <BrandLogo size={20} />
-            <span>AgentGateway</span>
-          </a>
         </div>
-        {bootstrap && !bootstrap.storage_unlocked && (
-          <StatusBadge tone="warning">未解锁</StatusBadge>
-        )}
+        <div className="ag-crumb"><span>{current?.group} / </span>{current?.label}</div>
+        <CommandMenu />
+        <button type="button" className="ag-btn ag-btn-sm" aria-label="切换明暗"
+          onClick={() => setMode(resolved === 'dark' ? 'light' : 'dark')}>
+          {resolved === 'dark' ? '亮' : '暗'}
+        </button>
+        <a href={buildHref('system')} aria-label="存储状态">
+          <StatusBadge tone={bootstrap?.storage_unlocked ? 'success' : 'warning'}>
+            {bootstrap?.storage_unlocked ? '已解锁' : '未解锁'}
+          </StatusBadge>
+        </a>
       </header>
 
       {mobileNavOpen && (
@@ -178,12 +199,8 @@ export function App(): React.JSX.Element {
               <BrandLogo size={22} />
               <span>AgentGateway</span>
             </div>
-            <div className="ag-brand-sub">控制面</div>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            {bootstrap && !bootstrap.storage_unlocked && (
-              <StatusBadge tone="warning">未解锁</StatusBadge>
-            )}
             <button
               type="button"
               className="ag-btn ag-btn-sm ag-icon-btn ag-mobile-close-btn"
@@ -202,11 +219,12 @@ export function App(): React.JSX.Element {
               return (
                 <a
                   key={node.item.id}
+                  title={node.item.label} aria-label={node.item.label} aria-current={active ? 'page' : undefined}
                   href={buildHref(node.item.id)}
                   className={`ag-nav-item${active ? ' is-active' : ''}`}
                   onClick={() => setMobileNavOpen(false)}
                 >
-                  <span>{node.item.label}</span>
+                  <NavIcon id={node.item.id} /><span>{node.item.label}</span>
                 </a>
               );
             }
@@ -218,11 +236,12 @@ export function App(): React.JSX.Element {
                   return (
                     <a
                       key={sub.id}
+                      title={sub.label} aria-label={sub.label} aria-current={active ? 'page' : undefined}
                       href={buildHref(sub.id)}
                       className={`ag-nav-item${active ? ' is-active' : ''}`}
                       onClick={() => setMobileNavOpen(false)}
                     >
-                      <span>{sub.label}</span>
+                      <NavIcon id={sub.id} /><span>{sub.label}</span>
                     </a>
                   );
                 })}
@@ -267,7 +286,7 @@ export function App(): React.JSX.Element {
               className="ag-btn ag-btn-sm"
               onClick={() => void handleLogout()}
             >
-              退出登录
+              退出<span className="ag-exit-label">登录</span>
             </button>
           </div>
         </div>

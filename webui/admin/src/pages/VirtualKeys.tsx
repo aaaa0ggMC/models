@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { adminApi, ApiRequestError, type ActionableError } from '../api/client.js';
 import { computeModelAvailability } from '../api/model-availability.js';
 import type {
@@ -14,6 +14,7 @@ import type {
 } from '../api/types.js';
 import {
   ConfirmModal,
+  CopyButton,
   EmptyState,
   ErrorBanner,
   Modal,
@@ -74,7 +75,9 @@ export function VirtualKeysPage(): React.JSX.Element {
     plaintext: string;
     masked: string;
   } | null>(null);
-  const [copied, setCopied] = useState<boolean>(false);
+  const [search, setSearch] = useState('');
+  const usageRequest = useRef(0);
+  const mounted = useRef(false);
 
   // 按 key 查看用量弹窗（97 §2.5 #2）
   const [usageModalKey, setUsageModalKey] = useState<VirtualKeyDto | null>(null);
@@ -118,7 +121,9 @@ export function VirtualKeysPage(): React.JSX.Element {
   }, []);
 
   useEffect(() => {
+    mounted.current = true;
     void loadAll();
+    return () => { mounted.current = false; };
   }, [loadAll]);
 
   const availability = useMemo(
@@ -288,7 +293,6 @@ export function VirtualKeysPage(): React.JSX.Element {
       });
 
       setCreateOpen(false);
-      setCopied(false);
       setCreatedSecret({
         name: res.key.name,
         plaintext: res.plaintext,
@@ -307,19 +311,21 @@ export function VirtualKeysPage(): React.JSX.Element {
   }
 
   async function handleOpenUsage(vk: VirtualKeyDto) {
+    const request = ++usageRequest.current;
     setUsageModalKey(vk);
     setKeyUsage(null);
     setLoadingUsage(true);
     try {
       const res = await adminApi.getVirtualKeyUsage(vk.key_id);
-      setKeyUsage(res.usage);
+      if (request === usageRequest.current) setKeyUsage(res.usage);
     } catch (err) {
+      if (request !== usageRequest.current) return;
       setError({
         category: '读取用量失败',
         message: err instanceof Error ? err.message : '未能获取用量',
       });
     } finally {
-      setLoadingUsage(false);
+      if (request === usageRequest.current) setLoadingUsage(false);
     }
   }
 
@@ -356,10 +362,18 @@ export function VirtualKeysPage(): React.JSX.Element {
     setPurging(true);
     setError(null);
     try {
-      await Promise.all(keys.map((k) => adminApi.deleteVirtualKey(k.key_id)));
+      let failures = 0;
+      for (let i = 0; i < keys.length; i += 6) {
+        if (!mounted.current) return;
+        const batch = await Promise.allSettled(keys.slice(i, i + 6).map(k => adminApi.deleteVirtualKey(k.key_id)));
+        failures += batch.filter(r => r.status === 'rejected').length;
+        if (failures) break;
+      }
+      if (!mounted.current) return;
       setPurgeOpen(false);
       setPurgeConfirmInput('');
       await loadAll();
+      if (failures) setError({ category: '销毁已中止', message: `${failures} 项失败，请核对列表` });
     } catch (err) {
       setError({
         category: '销毁失败',
@@ -370,13 +384,16 @@ export function VirtualKeysPage(): React.JSX.Element {
     }
   }
 
+  const filtered = keys.filter(k => [k.name, k.note, k.masked, k.key_id].some(
+    value => value?.toLowerCase().includes(search.trim().toLowerCase()),
+  ));
   return (
     <div className="ag-page">
       <PageHeader
         title="客户端密钥"
         helpSection="clientKey"
         actions={
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <div className="ag-toolbar">
             {keys.some((k) => k.is_debug) && (
               <button
                 type="button"
@@ -404,7 +421,7 @@ export function VirtualKeysPage(): React.JSX.Element {
             {keys.length > 0 && (
               <button
                 type="button"
-                className="ag-btn ag-btn-danger"
+                className="ag-btn ag-btn-danger" disabled={!!search.trim()}
                 onClick={() => {
                   setPurgeConfirmInput('');
                   setPurgeOpen(true);
@@ -473,6 +490,11 @@ export function VirtualKeysPage(): React.JSX.Element {
         />
       ) : (
         <div className="ag-card" style={{ padding: 0, overflow: 'hidden' }}>
+          <div className="ag-toolbar" style={{ padding: '12px 14px 0' }}>
+            <input type="search" className="ag-input" style={{ width: 'min(280px, 100%)' }}
+              aria-label="查找密钥" placeholder="名称、备注或标识" value={search} onChange={e => setSearch(e.target.value)} />
+            <span className="ag-secondary">{filtered.length} / {keys.length}</span>
+          </div>
           <div className="ag-table-wrap">
             <table className="ag-table">
               <thead>
@@ -487,7 +509,8 @@ export function VirtualKeysPage(): React.JSX.Element {
                 </tr>
               </thead>
               <tbody>
-                {keys.map((vk) => (
+                {!filtered.length && <tr><td colSpan={7}>无匹配项</td></tr>}
+                {filtered.map((vk) => (
                   <tr key={vk.key_id}>
                     <td>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -1018,18 +1041,7 @@ export function VirtualKeysPage(): React.JSX.Element {
           <code className="ag-mono" style={{ wordBreak: 'break-all', fontWeight: 600 }}>
             {createdSecret?.plaintext}
           </code>
-          <button
-            type="button"
-            className="ag-btn ag-btn-primary"
-            onClick={() => {
-              if (createdSecret?.plaintext) {
-                void navigator.clipboard?.writeText(createdSecret.plaintext);
-                setCopied(true);
-              }
-            }}
-          >
-            {copied ? '已复制' : '复制密钥'}
-          </button>
+          <CopyButton text={createdSecret?.plaintext ?? ''} label="复制密钥" primary />
         </div>
       </Modal>
 
@@ -1037,7 +1049,7 @@ export function VirtualKeysPage(): React.JSX.Element {
       <Modal
         open={usageModalKey !== null}
         title={`密钥用量 · ${usageModalKey?.name ?? ''}`}
-        onClose={() => setUsageModalKey(null)}
+        onClose={() => { usageRequest.current++; setUsageModalKey(null); }}
       >
         {loadingUsage ? (
           <div className="ag-skeleton" style={{ height: 96 }} />

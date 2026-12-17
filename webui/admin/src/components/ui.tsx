@@ -5,6 +5,25 @@ import type { ActionableError } from '../api/client.js';
 
 export type BadgeTone = 'success' | 'warning' | 'danger' | 'info' | 'neutral';
 
+export function CopyButton({ text, label = '复制', primary = false }: {
+  text: string; label?: string; primary?: boolean;
+}) {
+  const [result, setResult] = useState('');
+  useEffect(() => {
+    if (!result) return;
+    const timer = window.setTimeout(() => setResult(''), 2000);
+    return () => window.clearTimeout(timer);
+  }, [result]);
+  return <button type="button" aria-live="polite" disabled={!text || !!result}
+    className={`ag-btn ${primary ? 'ag-btn-primary' : 'ag-btn-sm'}`}
+    onClick={async () => {
+      try {
+        await navigator.clipboard.writeText(text);
+        setResult('已复制');
+      } catch { setResult('请手动复制'); }
+    }}>{result || label}</button>;
+}
+
 /**
  * 五档状态标签 + 三编码（颜色 + 几何形状图标 + 文字，97 §4.3：颜色永远不是唯一编码）。
  */

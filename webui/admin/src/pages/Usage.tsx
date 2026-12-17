@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { adminApi, ApiRequestError, type ActionableError } from '../api/client.js';
 import type {
   BalanceProbeResponse,
@@ -53,7 +53,10 @@ export function UsagePage({
   const [probingBalance, setProbingBalance] = useState<boolean>(false);
   const [error, setError] = useState<ActionableError | null>(null);
 
+  const pending = useRef<AbortController>();
   const loadUsage = useCallback(async () => {
+    pending.current?.abort();
+    const { signal } = (pending.current = new AbortController());
     setLoading(true);
     setError(null);
     const spec = USAGE_RANGES[range];
@@ -62,39 +65,44 @@ export function UsagePage({
 
     try {
       const [uRes, tsRes] = await Promise.all([
-        adminApi.getUsageDashboard(fromTs, now),
-        adminApi.getUsageTimeseries(fromTs, now, spec.bucketMs),
+        adminApi.getUsageDashboard(fromTs, now, signal),
+        adminApi.getUsageTimeseries(fromTs, now, spec.bucketMs, signal),
       ]);
+      if (signal.aborted) return;
       setUsage(uRes);
       setTimeseries(tsRes);
     } catch (err) {
+      if (signal.aborted) return;
       setError(
         err instanceof ApiRequestError
           ? err.actionable
           : { category: '加载失败', message: err instanceof Error ? err.message : '加载失败' },
       );
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
   }, [range]);
 
   useEffect(() => {
     void loadUsage();
+    return () => pending.current?.abort();
   }, [loadUsage]);
 
   async function handleProbeBalance() {
+    const atStart = pending.current;
     setProbingBalance(true);
     setError(null);
     try {
       const res = await adminApi.probeBalance();
-      setProbedBalance(res);
       if (!res.ok) {
         setError({
           category: '余额查询未完成',
           message: res.error ?? '上游未返回余额数据',
         });
+        return;
       }
-      await loadUsage();
+      setProbedBalance(res);
+      if (atStart === pending.current && !atStart?.signal.aborted) await loadUsage();
     } catch (err) {
       setError({
         category: '余额查询异常',
@@ -141,7 +149,7 @@ export function UsagePage({
               onClick={() => void loadUsage()}
               disabled={loading}
             >
-              刷新
+              {loading ? '刷新中…' : '刷新'}
             </button>
           </>
         }
@@ -169,7 +177,7 @@ export function UsagePage({
       )}
 
       {/* 1. 核心指标统计卡 */}
-      <div className="ag-grid-4">
+      <div className="ag-grid-4 ag-stat-strip">
         <div className="ag-stat-card">
           <span className="ag-stat-label">区间等价额度</span>
           <div className="ag-stat-value">

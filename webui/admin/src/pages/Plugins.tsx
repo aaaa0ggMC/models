@@ -449,7 +449,7 @@ export function PluginsPage(): React.JSX.Element {
                   })}
                 </div>
 
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <div className="ag-toolbar">
                   <input
                     className="ag-input"
                     style={{ flex: '1 1 180px', minWidth: 0, height: 32 }}

@@ -18,10 +18,12 @@ export function LoginPage({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<ActionableError | null>(null);
   // 门户链接令牌失效时，错误亮在登录页上（用户这时本来就要手动输一次）。
-  const shownError = error ?? urlLoginError;
+  const [dismissed, setDismissed] = useState<ActionableError | null>(null);
+  const shownError = error ?? (dismissed === urlLoginError ? null : urlLoginError);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (loading) return;
     if (!credential.trim()) {
       setError({ category: '缺少输入', message: '请输入登录凭据' });
       return;
@@ -74,19 +76,24 @@ export function LoginPage({
             { value: 'token', label: '访问令牌' },
           ]}
           onChange={(m) => {
+            if (loading || loginMode === m) return;
+            setCredential('');
             setLoginMode(m);
             setError(null);
           }}
         />
 
-        <ErrorBanner error={shownError} onDismiss={() => setError(null)} />
+        <ErrorBanner error={shownError} onDismiss={() => { setError(null); setDismissed(urlLoginError); }} />
 
         <div className="ag-field">
-          <label className="ag-field-label">
+          <label className="ag-field-label" htmlFor="ag-login-field">
             {loginMode === 'password' ? '管理员口令' : '访问令牌'}
           </label>
           <input
             type="password"
+            id="ag-login-field"
+            disabled={loading}
+            autoComplete={loginMode === 'password' ? 'current-password' : 'off'}
             className="ag-input ag-mono"
             value={credential}
             onChange={(e) => setCredential(e.target.value)}

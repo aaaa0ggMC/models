@@ -14,8 +14,10 @@ export function RoutingEnginePage(): React.JSX.Element {
   const [accessPaths, setAccessPaths] = useState<AccessPathDto[]>([]);
   const [capabilities, setCapabilities] = useState<CapabilityMatrixEntry[]>([]);
   const [error, setError] = useState<ActionableError | null>(null);
+  const [loading, setLoading] = useState(true);
 
   const loadMeta = useCallback(async () => {
+    setLoading(true);
     setError(null);
     try {
       const [pRes, apRes, capRes] = await Promise.all([
@@ -32,6 +34,8 @@ export function RoutingEnginePage(): React.JSX.Element {
           ? err.actionable
           : { category: '加载失败', message: err instanceof Error ? err.message : '加载失败' },
       );
+    } finally {
+      setLoading(false);
     }
   }, []);
 
@@ -51,7 +55,11 @@ export function RoutingEnginePage(): React.JSX.Element {
 
   return (
     <div className="ag-page">
-      <PageHeader title="路由引擎" helpSection="aliases" />
+      <PageHeader title="路由引擎" helpSection="aliases" actions={
+        <button type="button" className="ag-btn" disabled={loading} onClick={() => void loadMeta()}>
+          {loading ? '刷新中…' : '刷新模型选项'}
+        </button>
+      } />
       <ErrorBanner error={error} onDismiss={() => setError(null)} />
       <RouteGraphCanvas
         providers={providers}

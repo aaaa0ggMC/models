@@ -277,7 +277,7 @@ export function SystemPage(): React.JSX.Element {
       {keystore && (
         <div className="ag-card">
           <div className="ag-card-header">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <div className="ag-toolbar">
               <h2 className="ag-section-title">加密密钥库状态</h2>
               <StatusBadge tone={keystore.unlocked ? 'success' : 'danger'}>
                 {keystore.unlocked ? '已解锁' : '未解锁'}

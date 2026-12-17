@@ -641,8 +641,8 @@ export function ProviderBalancesPage(): React.JSX.Element {
       setProbingIds(new Set(targetIds));
       setRefreshProgress({ done: 0, total: targetIds.length });
 
-      await Promise.allSettled(
-        targetIds.map(async (pid) => {
+      let failures = 0;
+      async function probe(pid: string) {
           try {
             const res = await adminApi.refreshRoutingTelemetry(pid);
             if (runIdRef.current !== runId) return;
@@ -650,9 +650,9 @@ export function ProviderBalancesPage(): React.JSX.Element {
             if (snap !== undefined) {
               setSnapshots((prev) => ({ ...prev, [pid]: snap }));
               setRevealedOrder((prev) => (prev.includes(pid) ? prev : [...prev, pid]));
-            }
+            } else failures++;
           } catch {
-            // 单个渠道探测失败不阻塞其余卡片逐个弹出
+            failures++;
           } finally {
             if (runIdRef.current !== runId) return;
             done += 1;
@@ -664,8 +664,17 @@ export function ProviderBalancesPage(): React.JSX.Element {
             });
             setRefreshProgress({ done, total: targetIds.length });
           }
-        }),
-      );
+      }
+      const queue = targetIds.values();
+      await Promise.all(Array.from({ length: Math.min(6, targetIds.length) }, async () => {
+        for (const pid of queue) {
+          if (runIdRef.current !== runId) return;
+          await probe(pid);
+        }
+      }));
+      if (failures && runIdRef.current === runId) {
+        setError({ category: '余量探测未完成', message: `${failures} 个渠道失败，请重试` });
+      }
     } catch (err) {
       if (runIdRef.current !== runId) return;
       setError(
@@ -705,6 +714,7 @@ export function ProviderBalancesPage(): React.JSX.Element {
 
   useEffect(() => {
     void loadData(true);
+    return () => { runIdRef.current++; };
   }, [loadData]);
 
   const providerNameMap = useMemo(() => {
@@ -768,7 +778,7 @@ export function ProviderBalancesPage(): React.JSX.Element {
           <button
             type="button"
             className="ag-btn ag-btn-primary ag-tabular"
-            disabled={refreshing}
+            disabled={refreshing || refreshingOne !== null}
             onClick={() => void loadData(true)}
           >
             {refreshing
@@ -831,7 +841,7 @@ export function ProviderBalancesPage(): React.JSX.Element {
               <button
                 type="button"
                 className="ag-btn ag-btn-sm"
-                disabled={refreshingOne === selectedSnapshot.provider}
+                disabled={refreshing || refreshingOne !== null}
                 onClick={() => void refreshSingle(selectedSnapshot.provider)}
               >
                 {refreshingOne === selectedSnapshot.provider ? '刷新中…' : '刷新此渠道'}

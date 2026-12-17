@@ -31,6 +31,10 @@ export function ChannelsPage(): React.JSX.Element {
   const [editingProvider, setEditingProvider] = useState<ProviderConfig | null>(null);
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [search, setSearch] = useState('');
+  const filtered = providers.filter(p => [p.id, p.label, p.dialect].some(
+    value => value?.toLowerCase().includes(search.trim().toLowerCase()),
+  ));
   const [testingId, setTestingId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ProviderConfig | null>(null);
   const [batchDeleteOpen, setBatchDeleteOpen] = useState<boolean>(false);
@@ -44,6 +48,7 @@ export function ChannelsPage(): React.JSX.Element {
         adminApi.listProviderPresets().catch(() => ({ items: [] as ProviderPreset[], total: 0 })),
       ]);
       setProviders(pRes.items);
+      setSelectedIds(new Set());
       setPresets(presetRes.items);
     } catch (err) {
       setError(
@@ -60,10 +65,6 @@ export function ChannelsPage(): React.JSX.Element {
     void loadAll();
   }, [loadAll]);
 
-  function hasCredentialForProvider(providerId: string): boolean {
-    const prov = providers.find((p) => p.id === providerId);
-    return prov?.has_key === true;
-  }
 
   async function handleToggleEnable(prov: ProviderConfig, nextEnabled: boolean) {
     try {
@@ -257,6 +258,12 @@ export function ChannelsPage(): React.JSX.Element {
         />
       ) : (
         <div className="ag-card" style={{ padding: 0, overflow: 'hidden' }}>
+          <div className="ag-toolbar" style={{ padding: '12px 14px 0' }}>
+            <input type="search" className="ag-input" style={{ width: 'min(280px, 100%)' }}
+              aria-label="查找渠道" placeholder="名称、标识或协议" value={search}
+              onChange={e => { setSelectedIds(new Set()); setSearch(e.target.value); }} />
+            <span className="ag-secondary">{filtered.length} / {providers.length}</span>
+          </div>
           <div className="ag-table-wrap">
             <table className="ag-table">
               <thead>
@@ -265,14 +272,14 @@ export function ChannelsPage(): React.JSX.Element {
                     <input
                       type="checkbox"
                       checked={
-                        providers.length > 0 &&
-                        providers.every((p) => selectedIds.has(p.id))
+                        filtered.length > 0 &&
+                        filtered.every((p) => selectedIds.has(p.id))
                       }
                       onChange={() => {
-                        if (providers.every((p) => selectedIds.has(p.id))) {
+                        if (filtered.every((p) => selectedIds.has(p.id))) {
                           setSelectedIds(new Set());
                         } else {
-                          setSelectedIds(new Set(providers.map((p) => p.id)));
+                          setSelectedIds(new Set(filtered.map((p) => p.id)));
                         }
                       }}
                       aria-label="全选渠道"
@@ -288,9 +295,10 @@ export function ChannelsPage(): React.JSX.Element {
                 </tr>
               </thead>
               <tbody>
-                {providers.map((prov) => {
+                {!filtered.length && <tr><td colSpan={8}>无匹配项</td></tr>}
+                {filtered.map((prov) => {
                   const autoOff = isProviderAutoDisabled(prov.auto_disabled);
-                  const hasCred = hasCredentialForProvider(prov.id);
+                  const hasCred = prov.has_key === true;
                   const modelSummary =
                     prov.model_source.kind === 'static'
                       ? `${prov.model_source.models.length} 个模型`
@@ -427,7 +435,7 @@ export function ChannelsPage(): React.JSX.Element {
         editingProvider={editingProvider}
         presets={presets}
         existingProviderIds={providers.map((p) => p.id)}
-        hasCredentialForProvider={hasCredentialForProvider}
+        hasCredentialForProvider={id => providers.some(p => p.id === id && p.has_key === true)}
         onClose={() => setModalOpen(false)}
         onSaved={() => void loadAll()}
       />

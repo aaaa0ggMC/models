@@ -239,7 +239,7 @@ export function AliasesPage(): React.JSX.Element {
           </div>
         </div>
         <form
-          style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}
+          className="ag-toolbar"
           onSubmit={handleProbeResolve}
         >
           <input

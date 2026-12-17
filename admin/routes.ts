@@ -518,10 +518,12 @@ export function createAdminRouter(deps: AdminRouterDeps): AdminRouteHandler {
         return true;
       }
       if (route === 'routing-telemetry/refresh' && method === 'POST') {
-        const body =
-          (await readJson<{ provider?: string }>(req, res).catch(
-            () => ({}) as { provider?: string },
-          )) ?? {};
+        const body = await readJson<{ provider?: string }>(req, res);
+        if (body === undefined) return true;
+        if (body.provider !== undefined && typeof body.provider !== 'string') {
+          sendJson(res, 400, { error: { code: 'invalid_provider', message: '渠道参数须为字符串' } });
+          return true;
+        }
         const target =
           typeof body.provider === 'string' && body.provider.trim() !== ''
             ? body.provider.trim()
@@ -1067,8 +1069,7 @@ export function createAdminRouter(deps: AdminRouterDeps): AdminRouteHandler {
 
       // ---- 审计日志 ----
       if (route === 'audit' && method === 'GET') {
-        const limit = parseIntOrUndefined(url.searchParams.get('limit')) ?? 100;
-        const offset = parseIntOrUndefined(url.searchParams.get('offset')) ?? 0;
+        const { limit, offset } = pageBounds(url);
         const { items, total } = await service.listAudit(limit, offset);
         sendJson(res, 200, { items, total, limit, offset });
         return true;
@@ -1190,13 +1191,18 @@ async function readJson<T>(req: IncomingMessage, res: ServerResponse): Promise<T
   const text = Buffer.concat(chunks).toString('utf8');
   if (text.trim() === '') return {} as T;
   try {
-    return JSON.parse(text) as T;
+    const value: unknown = JSON.parse(text);
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+      sendJson(res, 400, { error: { code: 'invalid_json', message: '请求体须为 JSON 对象' } });
+      return undefined;
+    }
+    return value as T;
   } catch {
-    // 只回前缀片段，不回整个 body——body 里可能有 secret
+    // 即使只截取前缀也可能包含完整凭据。
     sendJson(res, 400, {
       error: {
         code: 'invalid_json',
-        message: `请求体不是合法 JSON（前 80 字符: ${text.slice(0, 80)}）`,
+        message: '请求体不是合法 JSON',
       },
     });
     return undefined;
@@ -1207,13 +1213,18 @@ function pageOf<T>(
   items: T[],
   url: URL,
 ): { items: T[]; total: number; limit: number; offset: number } {
+  const { limit, offset } = pageBounds(url);
+  return { items: items.slice(offset, offset + limit), total: items.length, limit, offset };
+}
+
+function pageBounds(url: URL): { limit: number; offset: number } {
   const q: PageQuery = {
     limit: parseIntOrUndefined(url.searchParams.get('limit')),
     offset: parseIntOrUndefined(url.searchParams.get('offset')),
   };
   const limit = Math.min(Math.max(q.limit ?? 100, 1), 1000);
   const offset = Math.max(q.offset ?? 0, 0);
-  return { items: items.slice(offset, offset + limit), total: items.length, limit, offset };
+  return { limit, offset };
 }
 
 function parseIntOrUndefined(raw: string | null): number | undefined {

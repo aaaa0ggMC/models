@@ -505,7 +505,7 @@ export function SettingsPage(): React.JSX.Element {
               onClick={() => void loadAll()}
               disabled={loading}
             >
-              刷新
+              {loading ? '刷新中…' : '刷新'}
             </button>
           </>
         }

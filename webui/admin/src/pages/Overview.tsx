@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { adminApi, ApiRequestError, type ActionableError } from '../api/client.js';
 import { isProviderAutoDisabled } from '../api/model-availability.js';
 import type {
@@ -58,10 +58,13 @@ export function OverviewPage({
   const [timeseries, setTimeseries] = useState<UsageTimeseriesResponse | null>(null);
   const [providers, setProviders] = useState<ProviderConfig[]>([]);
   const [aliases, setAliases] = useState<AliasRuleDto[]>([]);
-  const [virtualKeys, setVirtualKeys] = useState<VirtualKeyDto[]>([]);
+  const [virtualKeys, setVirtualKeys] = useState<VirtualKeyDto[] | null>(null);
 
+  const pending = useRef<AbortController>();
   const loadData = useCallback(
     async (isBackground = false) => {
+      pending.current?.abort();
+      const { signal } = (pending.current = new AbortController());
       if (isBackground) setRefreshing(true);
       else setLoading(true);
       setError(null);
@@ -73,29 +76,33 @@ export function OverviewPage({
 
       try {
         const [u, pu, ts, provs, als, vks] = await Promise.all([
-          adminApi.getUsageDashboard(fromTs, now),
-          adminApi.getUsageDashboard(prevFromTs, fromTs),
-          adminApi.getUsageTimeseries(fromTs, now, spec.bucketMs),
+          adminApi.getUsageDashboard(fromTs, now, signal),
+          adminApi.getUsageDashboard(prevFromTs, fromTs, signal),
+          adminApi.getUsageTimeseries(fromTs, now, spec.bucketMs, signal),
           adminApi.listProviders(),
           adminApi.listAliases(),
-          adminApi.listVirtualKeys().catch(() => ({ items: [] as VirtualKeyDto[], total: 0, limit: 0, offset: 0 })),
+          adminApi.listVirtualKeys(signal).catch(() => null),
         ]);
 
+        if (signal.aborted) return;
         setUsage(u);
         setPrevUsage(pu);
         setTimeseries(ts);
         setProviders(provs.items);
         setAliases(als.items);
-        setVirtualKeys(vks.items);
+        setVirtualKeys(vks?.items ?? null);
       } catch (err) {
+        if (signal.aborted) return;
         setError(
           err instanceof ApiRequestError
             ? err.actionable
             : { category: '加载失败', message: err instanceof Error ? err.message : '加载失败' },
         );
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (!signal.aborted) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
     [range],
@@ -103,6 +110,7 @@ export function OverviewPage({
 
   useEffect(() => {
     void loadData(false);
+    return () => pending.current?.abort();
   }, [loadData]);
 
   function handleRangeChange(next: OverviewRangeKey) {
@@ -131,7 +139,7 @@ export function OverviewPage({
     (p) => p.has_key === true && p.credential_health !== 'error',
   ).length;
   const errorCreds = providers.filter((p) => p.credential_health === 'error').length;
-  const activeVks = virtualKeys.filter((k) => k.status === 'active').length;
+  const activeVks = virtualKeys?.filter((k) => k.status === 'active').length ?? '—';
 
   return (
     <div className="ag-page">
@@ -166,7 +174,7 @@ export function OverviewPage({
 
       {/* 1. 四张 KPI 统计卡（区间费用 / 请求数 / Token / 未定价请求，97 §2.1 #1） */}
       {loading && !usage ? (
-        <div className="ag-grid-4">
+        <div className="ag-grid-4 ag-stat-strip">
           {[0, 1, 2, 3].map((i) => (
             <div key={i} className="ag-stat-card">
               <div className="ag-skeleton" style={{ width: '45%', height: 14 }} />
@@ -176,7 +184,7 @@ export function OverviewPage({
           ))}
         </div>
       ) : (
-        <div className="ag-grid-4">
+        <div className="ag-grid-4 ag-stat-strip">
           <div className="ag-stat-card">
             <div className="ag-stat-top">
               <span className="ag-stat-label">区间费用</span>
