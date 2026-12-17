@@ -163,7 +163,7 @@ const gateway = createGateway({
   usageSource: {
     list: (fromTs, toTs) =>
       usageSink
-        .list(fromTs, toTs)
+        .listSummary(fromTs, toTs)
         .map((r) => ({
           request_id: r.request_id,
           ts: r.ts,

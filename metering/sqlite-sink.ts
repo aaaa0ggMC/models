@@ -14,6 +14,8 @@ import type { UsageRecord } from './usage-record.js';
 export class SqliteUsageStore implements UsageSink {
   private readonly db: DatabaseSync;
   private readonly ownsDb: boolean;
+  private summaryCache: UsageRecord[] | null = null;
+  private revision = 0;
 
   constructor(dbOrPath: string | DatabaseSync) {
     if (typeof dbOrPath === 'string') {
@@ -63,10 +65,84 @@ export class SqliteUsageStore implements UsageSink {
         );
       }
       this.db.exec('COMMIT');
+      this.revision += 1;
+      if (this.summaryCache !== null) {
+        for (const r of records) {
+          this.upsertSummary(stripFullMessages(r));
+        }
+      }
     } catch (err) {
       this.db.exec('ROLLBACK');
       throw err;
     }
+  }
+
+  getRevision(): number {
+    return this.revision;
+  }
+
+  private ensureSummaryCache(): UsageRecord[] {
+    if (this.summaryCache !== null) return this.summaryCache;
+    // 用 SQLite 内置 json_remove 在 C 层剥离大体积 full_message，避免把数百 MB 对话正文拖进 V8
+    const rows = this.db
+      .prepare(
+        "SELECT json_remove(record_json, '$.full_message', '$.full_messages') AS summary_json FROM usage_records ORDER BY ts ASC",
+      )
+      .all() as unknown as Array<{ summary_json: string }>;
+    const out: UsageRecord[] = [];
+    for (const row of rows) {
+      try {
+        out.push(JSON.parse(row.summary_json) as UsageRecord);
+      } catch {
+        // 忽略损坏行
+      }
+    }
+    this.summaryCache = out;
+    return out;
+  }
+
+  private upsertSummary(record: UsageRecord): void {
+    const cache = this.summaryCache;
+    if (cache === null) return;
+    const existingIdx = cache.findIndex((r) => r.request_id === record.request_id);
+    if (existingIdx !== -1) {
+      cache.splice(existingIdx, 1);
+    }
+    if (cache.length === 0 || cache[cache.length - 1]!.ts <= record.ts) {
+      cache.push(record);
+      return;
+    }
+    let lo = 0;
+    let hi = cache.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (cache[mid]!.ts <= record.ts) lo = mid + 1;
+      else hi = mid;
+    }
+    cache.splice(lo, 0, record);
+  }
+
+  /**
+   * 轻量级时间区间查询（不含 `full_messages`），供管理面看板/热力图/路由遥测高频调用。
+   * 首次调用懒加载并缓存剥离正文的轻量索引，后续写穿更新 + 二分检索，避免重复扫库与大 JSON 反序列化。
+   */
+  listSummary(fromTs: number, toTs: number): UsageRecord[] {
+    const cache = this.ensureSummaryCache();
+    if (cache.length === 0 || toTs < fromTs) return [];
+    let lo = 0;
+    let hi = cache.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (cache[mid]!.ts < fromTs) lo = mid + 1;
+      else hi = mid;
+    }
+    const out: UsageRecord[] = [];
+    for (let i = lo; i < cache.length; i += 1) {
+      const r = cache[i]!;
+      if (r.ts > toTs) break;
+      out.push(r);
+    }
+    return out;
   }
 
   list(fromTs: number, toTs: number): UsageRecord[] {
@@ -92,8 +168,16 @@ export class SqliteUsageStore implements UsageSink {
   }
 
   close(): void {
+    this.summaryCache = null;
     if (this.ownsDb) {
       this.db.close();
     }
   }
+}
+
+function stripFullMessages(record: UsageRecord): UsageRecord {
+  if (record.full_message === undefined) return record;
+  const copy = { ...record };
+  delete copy.full_message;
+  return copy;
 }
