@@ -157,6 +157,7 @@ const gateway = createGateway({
       return { rotated: true, active_dek_id: id };
     },
   },
+  pluginKv: new storage.SqlitePluginKV(sqliteDb),
   adminStaticRoot: path.join(DIST, 'webui', 'admin'),
   adminAccessToken: ADMIN_TOKEN,
   usageSource: {
@@ -227,6 +228,7 @@ const server = await startHttpServer({
   runner: gateway.runner,
   adminHandler: gateway.admin.routeHandler,
   models,
+  subscriptionQuota: gateway.subscriptionQuotaEndpoints,
   tools: gateway.toolEndpoints,
   audio: gateway.audioEndpoints,
   modalities: gateway.modalityEndpoints,

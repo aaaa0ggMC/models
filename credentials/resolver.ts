@@ -98,6 +98,11 @@ export interface CredentialResolver {
     credential?: UpstreamCredential,
   ): Promise<ResolvedHeaders>;
   /**
+   * 遇上游 401（如套餐升级/服务端提前吊销 access_token）时，强制使用 refresh_token 刷新 OAuth 凭据。
+   * 返回 true 表示已成功刷新并更新内存与持久化存储，调用方可立即重试一次。
+   */
+  forceRefreshOAuth?(accessPath: string, credentialId?: string): Promise<boolean>;
+  /**
    * 该 access path 当前是订阅路径还是按量路径（S10 与工具端点定 cash/as_api 口径用）。
    *
    * `credential` 显式指定判哪一把（S10 传本次实际用的那把）；不传 = 判优先级最高的
@@ -580,6 +585,25 @@ export class EnvCredentialResolver implements CredentialResolver {
       headers,
       credential_id: cred.id,
     };
+  }
+
+  async forceRefreshOAuth(accessPath: string, credentialId?: string): Promise<boolean> {
+    const creds = this.credentialsFor(accessPath);
+    const cred =
+      credentialId === undefined
+        ? creds[0]
+        : (creds.find((c) => c.id === credentialId) ?? creds[0]);
+    if (cred === undefined) return false;
+    const secret = await this.readSecret(cred);
+    if (secret === undefined) return false;
+    const payload = parseOAuthSecret(secret);
+    if (payload === undefined || payload.refresh_token === '') return false;
+    try {
+      await this.refreshOAuthWithLock(cred.id, payload);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private async refreshOAuthWithLock(

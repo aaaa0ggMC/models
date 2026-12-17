@@ -24,4 +24,5 @@ export * from './crypto/wrap.js';
 export * from './keystore.js';
 export * from './record-store.js';
 export * from './sqlite-record-store.js';
+export * from './sqlite-plugin-kv.js';
 export * from './virtual-keys.js';

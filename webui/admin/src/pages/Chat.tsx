@@ -30,6 +30,7 @@ interface ConversationTurn {
   startedAtMs?: number;
   reasoning?: string;
   durationMs?: number;
+  ttftMs?: number;
   usage?: AgentChatUsage;
   toolCalls: AgentToolCallView[];
   secrets: AgentSecretDisclosure[];
@@ -350,6 +351,9 @@ export function ChatPage(): React.JSX.Element {
                 ...(finalRes.reasoning ? { reasoning: finalRes.reasoning } : {}),
                 ...(finalRes.duration_ms !== undefined
                   ? { durationMs: finalRes.duration_ms }
+                  : {}),
+                ...(finalRes.ttft_ms !== undefined
+                  ? { ttftMs: finalRes.ttft_ms }
                   : {}),
                 ...(finalRes.usage ? { usage: finalRes.usage } : {}),
                 status: finalRes.ok ? 'done' : 'error',
@@ -1218,13 +1222,20 @@ function TurnView({
               <span>思考 {formatInt(turn.usage.reasoning_tokens)}</span>
             )}
             <span>合计 {formatInt(turn.usage.total_tokens)} Token</span>
-            {turn.durationMs !== undefined &&
-              turn.durationMs > 0 &&
-              turn.usage.output_tokens > 0 && (
+            {turn.ttftMs !== undefined && (
+              <span>首字 {formatDurationMs(turn.ttftMs)}</span>
+            )}
+            {(() => {
+              if (turn.durationMs === undefined || turn.usage.output_tokens <= 0) return null;
+              const genMs =
+                turn.ttftMs !== undefined ? turn.durationMs - turn.ttftMs : turn.durationMs;
+              if (genMs <= 0) return null;
+              return (
                 <span>
-                  速率 {((turn.usage.output_tokens / turn.durationMs) * 1000).toFixed(1)} tok/s
+                  速率 {((turn.usage.output_tokens / genMs) * 1000).toFixed(1)} tok/s
                 </span>
-              )}
+              );
+            })()}
           </div>
         )}
       </div>

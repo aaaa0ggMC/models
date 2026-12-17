@@ -490,6 +490,8 @@ export interface VirtualKeyDto {
   allowed_plugins?: string[];
   disabled_plugins?: string[];
   allowed_modalities?: string[];
+  is_debug?: boolean;
+  allowed_ips?: string[];
   rate_limit?: { rpm?: number; tpm?: number };
   budget_micros?: number;
   team_id?: string;
@@ -522,6 +524,8 @@ export interface VirtualKeyCreateRequest {
   allowed_plugins?: string[];
   disabled_plugins?: string[];
   allowed_modalities?: string[];
+  is_debug?: boolean;
+  allowed_ips?: string[];
   rate_limit?: { rpm?: number; tpm?: number };
   budget_micros?: number;
 }
@@ -537,6 +541,8 @@ export interface VirtualKeyUpdateRequest {
   allowed_plugins?: string[];
   disabled_plugins?: string[];
   allowed_modalities?: string[];
+  is_debug?: boolean;
+  allowed_ips?: string[];
   rate_limit?: { rpm?: number; tpm?: number } | null;
   budget_micros?: number | null;
 }
@@ -625,6 +631,7 @@ export interface AgentChatResponse {
   reasoning?: string;
   error?: string;
   duration_ms?: number;
+  ttft_ms?: number;
   usage?: AgentChatUsage;
 }
 

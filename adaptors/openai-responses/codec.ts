@@ -268,6 +268,10 @@ const SELF_SYNTHESIZED_EVENTS: ReadonlySet<string> = new Set([
   'response.output_text.done',
   'response.reasoning_text.delta',
   'response.reasoning_text.done',
+  'response.reasoning_summary_part.added',
+  'response.reasoning_summary_part.done',
+  'response.reasoning_summary_text.delta',
+  'response.reasoning_summary_text.done',
   'response.function_call_arguments.delta',
   'response.function_call_arguments.done',
 ]);
@@ -604,11 +608,11 @@ export class OpenAIResponsesCodec implements Adaptor {
     }
 
     if (type === 'reasoning') {
-      // 42 §4.2：`reasoning` item 只支持纯文本 content → ThinkingPart。
-      // summary / encrypted_content 在 DeepSeek 不支持（42 §2.1），整 item 进 _raw 保留。
+      // 42 §4.2：`reasoning` item 支持纯文本 content（DeepSeek）与 summary[]（OpenAI / xAI Grok）→ ThinkingPart；
+      // encrypted_content 等扩展字段整 item 进 _raw 保留。
       messages.push({
         role: 'assistant',
-        parts: [{ type: 'thinking', thinking: reasoningTextOf(item['content']), _raw: item }],
+        parts: [{ type: 'thinking', thinking: reasoningItemTextOf(item), _raw: item }],
       });
       return;
     }
@@ -1059,11 +1063,12 @@ export class OpenAIResponsesCodec implements Adaptor {
     const payload = req.payload as ChatPayload;
     const params = payload.params;
 
+    const sameFormat = req.source_format === PROVIDER_NAME;
     const body: Record<string, unknown> = {
       // **必须用 `resolved_model ?? model`**（与 openai-chat / anthropic-messages 同一立场）：
       // `resolved_model` 是 S2/S3/S4 写入的上游侧真实 model id，客户端传的可能是别名。
       model: req.resolved_model ?? req.model,
-      input: this.encodeInput(payload, warn),
+      input: this.encodeInput(payload, warn, sameFormat),
     };
 
     const instructions = this.encodeInstructions(payload.system);
@@ -1076,7 +1081,9 @@ export class OpenAIResponsesCodec implements Adaptor {
     const toolChoice = this.encodeToolChoice(payload.tool_choice, req.raw.nodes);
     if (toolChoice !== undefined) body['tool_choice'] = toolChoice;
 
-    if (params !== undefined) this.encodeParams(params, body, warn, req.raw.nodes);
+    if (params !== undefined) {
+      this.encodeParams(params, body, warn, req.raw.nodes, req.source_format === PROVIDER_NAME);
+    }
 
     if (req.stream !== undefined && req.stream.enabled) body['stream'] = true;
 
@@ -1155,6 +1162,7 @@ export class OpenAIResponsesCodec implements Adaptor {
   private encodeInput(
     payload: ChatPayload,
     warn: (code: string, fieldPath: string, message: string) => void,
+    sameFormat = true,
   ): unknown {
     const system = payload.system ?? [];
     const messages = payload.messages;
@@ -1174,7 +1182,7 @@ export class OpenAIResponsesCodec implements Adaptor {
     // system block（除第一条 = instructions 的）还原成 system/developer 角色 message item
     for (const [i, block] of system.entries()) {
       if (i === 0 && typeof block._raw === 'string') continue;
-      const raw = asRecord(block._raw);
+      const raw = sameFormat ? asRecord(block._raw) : undefined;
       const role =
         raw !== undefined && typeof raw['role'] === 'string' ? (raw['role'] as string) : 'system';
       const item: Record<string, unknown> = {
@@ -1182,7 +1190,9 @@ export class OpenAIResponsesCodec implements Adaptor {
         role,
         content: [{ type: 'input_text', text: block.text }],
       };
-      Object.assign(item, unmodelledFields(block._raw, MESSAGE_ITEM_MODELLED_KEYS));
+      if (sameFormat) {
+        Object.assign(item, unmodelledFields(block._raw, MESSAGE_ITEM_MODELLED_KEYS));
+      }
       items.push(item);
     }
 
@@ -1191,10 +1201,34 @@ export class OpenAIResponsesCodec implements Adaptor {
       // 拼在一条消息里），而 Responses 的契约是「每个 function_call 各跟一个
       // function_call_output item」。压成一个会让上游配对不上，所以按 part 拆开。
       if (message.role === 'tool') {
-        items.push(...this.encodeToolMessage(message, warn));
+        items.push(...this.encodeToolMessage(message, warn, sameFormat));
         continue;
       }
-      items.push(this.encodeInputItem(message, warn));
+      // 跨格式（如 openai.chat / anthropic.messages → openai.responses）时，assistant 消息
+      // 可能在 parts[] 里混装 text 与 tool_use；Responses 要求每个 tool_use 是独立的 function_call item。
+      if (!sameFormat && message.role === 'assistant') {
+        const toolUses = message.parts.filter((p): p is ToolUsePart => p.type === 'tool_use');
+        if (toolUses.length > 0) {
+          const nonToolParts = message.parts.filter(
+            (p) => p.type !== 'tool_use' && p.type !== 'thinking' && p.type !== 'redacted_thinking',
+          );
+          if (nonToolParts.length > 0) {
+            items.push(
+              this.encodeMessageItem({ ...message, parts: nonToolParts, _raw: undefined }, warn, false),
+            );
+          }
+          for (const tu of toolUses) {
+            items.push({
+              type: 'function_call',
+              call_id: tu.id,
+              name: tu.name,
+              arguments: tu.raw_arguments ?? JSON.stringify(tu.input ?? {}),
+            });
+          }
+          continue;
+        }
+      }
+      items.push(this.encodeInputItem(message, warn, sameFormat));
     }
     return items;
   }
@@ -1210,10 +1244,12 @@ export class OpenAIResponsesCodec implements Adaptor {
   private encodeInputItem(
     message: CanonicalMessage,
     warn: (code: string, fieldPath: string, message: string) => void,
+    sameFormat = true,
   ): Record<string, unknown> {
+    if (!sameFormat) return this.encodeMessageItem(message, warn, false);
     const raw = asRecord(message._raw);
     const rawType = raw === undefined ? undefined : str(raw['type']);
-    if (raw === undefined) return this.encodeMessageItem(message, warn);
+    if (raw === undefined) return this.encodeMessageItem(message, warn, true);
 
     if (rawType === 'function_call') {
       const toolUse = message.parts.find((p): p is ToolUsePart => p.type === 'tool_use');
@@ -1239,7 +1275,7 @@ export class OpenAIResponsesCodec implements Adaptor {
       // 整 item 原文已在 `_raw` 里（含 DeepSeek 扩展字段与 action.sources），原样还原
       return { ...raw };
     }
-    return this.encodeMessageItem(message, warn);
+    return this.encodeMessageItem(message, warn, true);
   }
 
   /**
@@ -1251,6 +1287,7 @@ export class OpenAIResponsesCodec implements Adaptor {
   private encodeToolMessage(
     message: CanonicalMessage,
     warn: (code: string, fieldPath: string, message: string) => void,
+    sameFormat = true,
   ): Array<Record<string, unknown>> {
     const results = message.parts.filter((p): p is ToolResultPart => p.type === 'tool_result');
     if (results.length === 0) {
@@ -1267,7 +1304,9 @@ export class OpenAIResponsesCodec implements Adaptor {
         call_id: result.tool_use_id,
         output: this.encodeToolResultContent(result.content, warn),
       };
-      Object.assign(item, unmodelledFields(message._raw, ['type', 'call_id', 'output']));
+      if (sameFormat) {
+        Object.assign(item, unmodelledFields(message._raw, ['type', 'call_id', 'output']));
+      }
       return item;
     });
   }
@@ -1281,8 +1320,9 @@ export class OpenAIResponsesCodec implements Adaptor {
   private encodeMessageItem(
     message: CanonicalMessage,
     warn: (code: string, fieldPath: string, message: string) => void,
+    sameFormat = true,
   ): Record<string, unknown> {
-    const raw = asRecord(message._raw);
+    const raw = sameFormat ? asRecord(message._raw) : undefined;
     const role =
       raw !== undefined && typeof raw['role'] === 'string' ? (raw['role'] as string) : message.role;
     // user / system / developer 用 input_text，assistant 用 output_text（42 §4.1）
@@ -1485,6 +1525,7 @@ export class OpenAIResponsesCodec implements Adaptor {
     body: Record<string, unknown>,
     warn: (code: string, fieldPath: string, message: string) => void,
     nodes: Record<string, unknown> | undefined,
+    sameFormat: boolean,
   ): void {
     if (params.max_output_tokens !== undefined) {
       body['max_output_tokens'] = params.max_output_tokens;
@@ -1507,6 +1548,11 @@ export class OpenAIResponsesCodec implements Adaptor {
       const summary = nodes?.['reasoning.summary'];
       if (typeof summary === 'string') reasoning['summary'] = summary;
       else if (thinking.include_summary === true) reasoning['summary'] = 'auto';
+      else if (!sameFormat && thinking.enabled && thinking.include_summary !== false) {
+        // 跨格式（如 OpenAI Chat reasoning_effort / Anthropic thinking）发往 Responses 上游
+        // （OpenAI / xAI Grok）时默认请求 reasoning summary，否则上游不返回 thinking 文本。
+        reasoning['summary'] = 'auto';
+      }
       const extras = asRecord(nodes?.['reasoning.extras']);
       if (extras !== undefined) Object.assign(reasoning, extras);
       if (Object.keys(reasoning).length > 0) body['reasoning'] = reasoning;
@@ -1682,8 +1728,9 @@ export class OpenAIResponsesCodec implements Adaptor {
     }
 
     if (type === 'reasoning') {
-      // 42 §4.2：纯文本 content → ThinkingPart；summary / encrypted_content 整 item 进 _raw
-      return [{ type: 'thinking', thinking: reasoningTextOf(item['content']), _raw: item }];
+      // 42 §4.2：content（DeepSeek）或 summary[]（OpenAI / xAI Grok）→ ThinkingPart；
+      // encrypted_content 等整 item 进 _raw 保留。
+      return [{ type: 'thinking', thinking: reasoningItemTextOf(item), _raw: item }];
     }
 
     if (type === 'function_call') {
@@ -2216,6 +2263,47 @@ export class OpenAIResponsesCodec implements Adaptor {
         return;
       }
 
+      case 'response.reasoning_summary_part.added': {
+        // OpenAI / xAI Grok Responses API 的推理摘要可能包含多个 summary_index 段；
+        // 第二段起补换行分隔，避免多段思考粘连。
+        const summaryIndex = num(payload['summary_index']) ?? 0;
+        const open = state.openParts.get(outputIndex);
+        if (summaryIndex > 0 && open !== undefined && open.text !== '') {
+          open.text += '\n\n';
+          yield this.makeFrame('delta', ctx, { kind: 'chat', index: outputIndex, thinking: '\n\n' });
+        }
+        return;
+      }
+
+      case 'response.reasoning_summary_text.delta': {
+        const delta = str(payload['delta']);
+        if (delta === undefined || delta === '') return;
+        let open = state.openParts.get(outputIndex);
+        if (open === undefined) {
+          open = { kind: 'thinking', text: '', args: '', raw: { type: 'reasoning' } };
+          state.openParts.set(outputIndex, open);
+        }
+        open.text += delta;
+        yield this.makeFrame('delta', ctx, { kind: 'chat', index: outputIndex, thinking: delta });
+        return;
+      }
+
+      case 'response.reasoning_summary_text.done': {
+        // 若上游未发过 delta 只发了 done，把完整 text 补成一条 thinking delta；
+        // 不在此处关闭 openParts，交由随后的 response.output_item.done 统一收尾（兼容多段 summary）。
+        const text = str(payload['text']);
+        const open = state.openParts.get(outputIndex);
+        if (text !== undefined && text !== '' && (open === undefined || open.text === '')) {
+          if (open !== undefined) open.text = text;
+          yield this.makeFrame('delta', ctx, { kind: 'chat', index: outputIndex, thinking: text });
+        }
+        return;
+      }
+
+      case 'response.reasoning_summary_part.done': {
+        return;
+      }
+
       case 'response.function_call_arguments.delta': {
         const delta = str(payload['delta']);
         if (delta === undefined || delta === '') return;
@@ -2301,7 +2389,7 @@ export class OpenAIResponsesCodec implements Adaptor {
             [PART_FRAME_NOTE_KEY]: {
               phase: 'end',
               index: outputIndex,
-              part: openPartToStream(open),
+              part: openPartToStream(open, asRecord(payload['item'])),
             },
           },
         });
@@ -3081,7 +3169,7 @@ function contentToText(content: unknown): string {
     .join('');
 }
 
-/** `reasoning` item 的 content[] → 纯文本（42 §4.2：只支持纯文本 content）。 */
+/** `reasoning` item 的 content[] / summary[] → 纯文本。 */
 function reasoningTextOf(content: unknown): string {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
@@ -3090,7 +3178,13 @@ function reasoningTextOf(content: unknown): string {
       const b = asRecord(block);
       return b !== undefined && typeof b['text'] === 'string' ? (b['text'] as string) : '';
     })
-    .join('');
+    .filter((s) => s !== '')
+    .join('\n\n');
+}
+
+/** 从 `reasoning` item 同时读取 `content`（DeepSeek）与 `summary`（OpenAI / xAI Grok）。 */
+function reasoningItemTextOf(item: Record<string, unknown>): string {
+  return reasoningTextOf(item['content']) || reasoningTextOf(item['summary']);
 }
 
 /** 一组 part 里的 thinking 文本（回写 `reasoning` item 用）。 */
@@ -3256,7 +3350,7 @@ function openPartToStream(open: OpenPart, finalItem?: Record<string, unknown>): 
         raw_arguments: str(item['arguments']) ?? open.args,
       };
     case 'thinking':
-      return { type: 'thinking', thinking: reasoningTextOf(item['content']) || open.text };
+      return { type: 'thinking', thinking: reasoningItemTextOf(item) || open.text };
     case 'unknown':
       return { type: 'unknown', raw_type: str(item['type']) ?? str(open.raw['type']), raw: item };
     default:
@@ -3288,6 +3382,7 @@ function streamPartToOutputItem(part: StreamPart, itemId: string): Record<string
       return {
         type: 'reasoning',
         id: itemId,
+        summary: part.thinking !== '' ? [{ type: 'summary_text', text: part.thinking }] : [],
         content: [{ type: 'reasoning_text', text: part.thinking }],
         status: 'completed',
       };

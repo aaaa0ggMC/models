@@ -354,6 +354,9 @@ describe('端到端：错误映射', () => {
     expect(out.error?.code).toBe('provider_unavailable');
     expect(out.error?.http_status).toBe(500);
     expect(sink.startStatus).toBe(500);
+    // 错误来源头：上游返回的错误必须能和网关自身错误区分开
+    expect(sink.startHeaders['x-ag-error-origin']).toBe('upstream');
+    expect(sink.startHeaders['x-ag-upstream-status']).toBe('500');
     // 错误体由客户端格式 codec 生成，不透传上游错误体（20 §7.2）
     const body = jsonBody(sink.text());
     expect(body['error']).toBeDefined();
@@ -382,6 +385,8 @@ describe('端到端：错误映射', () => {
     );
     const out = await outcome;
     expect(out.error?.http_status).toBe(400);
+    expect(out.error?.origin).toBe('upstream');
+    expect(out.error?.upstream_status).toBe(400);
     // 只打了一次（没有重试）
     expect(transport.requests).toHaveLength(1);
   });
@@ -712,5 +717,216 @@ describe('端到端：工具调用多轮循环', () => {
     await gateway.usageEmitter.flush();
     const rec = gateway.usageSink!.records[0]!;
     expect(rec.tool_calls.map((c) => c.name).sort()).toEqual(['get_time', 'get_weather']);
+  });
+
+  it('流式 agentic loop 返回客户端工具调用时，tool_calls.arguments 不重复拼接（防 {...}{...}）', async () => {
+    const sse = [
+      'data: ' +
+        JSON.stringify({
+          id: 'chatcmpl-loop-tool-1',
+          object: 'chat.completion.chunk',
+          created: 1700000000,
+          model: 'gpt-test-1',
+          choices: [{ index: 0, delta: { role: 'assistant', reasoning_content: '思考中' }, finish_reason: null }],
+        }) +
+        '\n\n',
+      'data: ' +
+        JSON.stringify({
+          id: 'chatcmpl-loop-tool-1',
+          object: 'chat.completion.chunk',
+          created: 1700000000,
+          model: 'gpt-test-1',
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: 'call_bash_1',
+                    type: 'function',
+                    function: { name: 'bash', arguments: '' },
+                  },
+                ],
+              },
+              finish_reason: null,
+            },
+          ],
+        }) +
+        '\n\n',
+      'data: ' +
+        JSON.stringify({
+          id: 'chatcmpl-loop-tool-1',
+          object: 'chat.completion.chunk',
+          created: 1700000000,
+          model: 'gpt-test-1',
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [{ index: 0, function: { arguments: '{"command":"pwd",' } }],
+              },
+              finish_reason: null,
+            },
+          ],
+        }) +
+        '\n\n',
+      'data: ' +
+        JSON.stringify({
+          id: 'chatcmpl-loop-tool-1',
+          object: 'chat.completion.chunk',
+          created: 1700000000,
+          model: 'gpt-test-1',
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [{ index: 0, function: { arguments: '"workdir":"/tmp"}' } }],
+              },
+              finish_reason: null,
+            },
+          ],
+        }) +
+        '\n\n',
+      'data: ' +
+        JSON.stringify({
+          id: 'chatcmpl-loop-tool-1',
+          object: 'chat.completion.chunk',
+          created: 1700000000,
+          model: 'gpt-test-1',
+          choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+        }) +
+        '\n\n',
+      'data: [DONE]\n\n',
+    ];
+
+    const transport = new ScriptedTransport([
+      {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+        chunks: sse.map((s) => Buffer.from(s, 'utf8')),
+      },
+    ]);
+
+    // 模拟内置工具插件（如 builtin-web-tools）只认领 ag_web_search，不认领客户端的 bash
+    const builtinPlugin: Plugin = {
+      manifest: {
+        name: 'mock-builtin-web',
+        version: '1.0.0',
+        hooks: ['onToolCall'],
+        tools: [{ name: 'ag_web_search', description: 'web search', parameters: { type: 'object' } }],
+        order: 10,
+      },
+      onToolCall: (call) => ({
+        type: 'tool_result',
+        tool_use_id: call.id,
+        content: 'ok',
+      }),
+    };
+
+    const { sink, outcome } = runOnce(
+      transport,
+      'openai.chat',
+      {
+        model: 'gpt-test-1',
+        stream: true,
+        messages: [{ role: 'user', content: 'run pwd' }],
+        tools: [
+          {
+            type: 'function',
+            function: {
+              name: 'bash',
+              description: 'run shell command',
+              parameters: {
+                type: 'object',
+                properties: { command: { type: 'string' }, workdir: { type: 'string' } },
+              },
+            },
+          },
+        ],
+        ag_agentic_loop: true,
+      },
+      '/v1/chat/completions',
+      [{ plugin: builtinPlugin }],
+    );
+
+    const out = await outcome;
+    expect(out.error).toBeUndefined();
+
+    // 按 OpenAI 客户端方式把所有 tool_calls 分片的 arguments 拼起来，必须是单份合法 JSON
+    const rawSse = sink.text();
+    const argsByIndex = new Map<number, string>();
+    for (const line of rawSse.split('\n')) {
+      if (!line.startsWith('data: ') || line === 'data: [DONE]') continue;
+      const chunk = JSON.parse(line.slice(6)) as {
+        choices?: Array<{
+          delta?: { tool_calls?: Array<{ index: number; function?: { arguments?: string } }> };
+        }>;
+      };
+      const tcs = chunk.choices?.[0]?.delta?.tool_calls;
+      if (!Array.isArray(tcs)) continue;
+      for (const tc of tcs) {
+        if (typeof tc.function?.arguments === 'string') {
+          argsByIndex.set(tc.index, (argsByIndex.get(tc.index) ?? '') + tc.function.arguments);
+        }
+      }
+    }
+
+    expect(argsByIndex.size).toBe(1);
+    const mergedArgs = [...argsByIndex.values()][0]!;
+    expect(JSON.parse(mergedArgs)).toEqual({ command: 'pwd', workdir: '/tmp' });
+  });
+
+  it('openai.responses 流式半途上游断开 → 归类为 upstream_error 且输出带顶层 type 的 response.failed（不触发 chunk type not found）', async () => {
+    const failingTransport: Transport = {
+      async send() {
+        async function* failingChunks(): AsyncIterable<Buffer> {
+          yield Buffer.from(
+            'data: {"id":"chatcmpl-break","object":"chat.completion.chunk","created":1763000400,"model":"gpt-test-1","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":null}]}\n\n',
+            'utf8',
+          );
+          throw new TypeError('terminated');
+        }
+        return {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+          chunks: failingChunks(),
+        };
+      },
+    };
+
+    const { sink, outcome } = runOnce(
+      failingTransport,
+      'openai.responses',
+      {
+        model: 'gpt-test-1',
+        stream: true,
+        input: 'hello',
+      },
+      '/v1/responses',
+    );
+
+    const out = await outcome;
+    expect(out.error?.code).toBe('upstream_error');
+    expect(out.error?.origin).toBe('upstream');
+
+    const rawSse = sink.text();
+    const events: Array<{ type?: string; response?: { status?: string; error?: { message?: string } } }> = [];
+    for (const line of rawSse.split('\n')) {
+      if (!line.startsWith('data: ')) continue;
+      const parsed = JSON.parse(line.slice(6)) as {
+        type?: string;
+        response?: { status?: string; error?: { message?: string } };
+      };
+      // OpenAI Responses 客户端要求每个 SSE data JSON 都有顶层 type 字段
+      expect(typeof parsed.type).toBe('string');
+      expect(parsed.type!.length).toBeGreaterThan(0);
+      events.push(parsed);
+    }
+
+    const failed = events.find((e) => e.type === 'response.failed');
+    expect(failed).toBeDefined();
+    expect(failed?.response?.status).toBe('failed');
+    expect(failed?.response?.error?.message).toContain('terminated');
   });
 });

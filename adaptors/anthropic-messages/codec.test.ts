@@ -1426,6 +1426,38 @@ describe('Anthropic 专项：fast path 与完整性', () => {
     expect(tools[0]).not.toHaveProperty('parameters');
     expect(tools[0]).not.toHaveProperty('strict');
   });
+
+  it('流式解码保留 content_block_delta 的 index（thinking@0 + tool_use@1 时 input_json_delta 不回落到 index 0）', async () => {
+    const ctx = ctxWithRoute(makeCtx());
+    const sseEvents = [
+      'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","model":"deepseek-v4"}}',
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Read README.md"}}',
+      'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}',
+      'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call_1","name":"read","input":{}}}',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\\"file_path\\":\\"README.md\\"}"}}',
+      'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}',
+      'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}',
+      'event: message_stop\ndata: {"type":"message_stop"}',
+    ];
+    const frames = [];
+    for await (const frame of codec.decodeStream(toAsync(sseEvents), ctx)) {
+      frames.push(frame);
+    }
+    const thinkingDelta = frames.find(
+      (f) => f.event === 'delta' && (f.data as { thinking?: string }).thinking !== undefined,
+    );
+    const toolArgDelta = frames.find(
+      (f) =>
+        f.event === 'delta' &&
+        (f.data as { tool_input_json?: string }).tool_input_json !== undefined,
+    );
+    expect((thinkingDelta?.data as { index?: number })?.index).toBe(0);
+    expect((toolArgDelta?.data as { index?: number })?.index).toBe(1);
+    expect((toolArgDelta?.data as { tool_input_json?: string })?.tool_input_json).toBe(
+      '{"file_path":"README.md"}',
+    );
+  });
 });
 
 /** 把数组包成 AsyncIterable（codec 的流式入参就是 AsyncIterable<unknown>）。 */

@@ -17,8 +17,15 @@ import type {
   CanonicalResponseEnvelope,
   CanonicalStreamEvent,
   RequestTrace,
+  StreamFrame,
 } from '../../ir/index.js';
-import { IR_VERSION, createCanonicalError, createRequestTrace, emptyUsage } from '../../ir/index.js';
+import {
+  IR_VERSION,
+  createCanonicalError,
+  createRequestTrace,
+  emptyUsage,
+  errorOriginHeaders,
+} from '../../ir/index.js';
 import { CTX_STATE_KEYS } from '../../ir/index.js';
 import type { MutableRequestContext } from '../context.js';
 import { createContext, type S0Options } from './stages/s0-ingress.js';
@@ -30,7 +37,7 @@ import { S4Encode } from './stages/s4-encode.js';
 import { S5Upstream } from './stages/s5-upstream.js';
 import { S6ProviderDecode } from './stages/s6-provider-decode.js';
 import { S7OnStreamChunk, aggregateEvents } from './stages/s7-on-stream-chunk.js';
-import { S8ClientEncode, serializeWireEvent, singleFrameStream } from './stages/s8-client-encode.js';
+import { S8ClientEncode, eventToFrame, serializeWireEvent } from './stages/s8-client-encode.js';
 import { S9OnResponse } from './stages/s9-on-response.js';
 import { S10UsageEmitter } from './stages/s10-usage-emitter.js';
 import type {
@@ -261,105 +268,172 @@ export class PipelineRunner {
         }
       };
 
-      const loopResult = await runToolLoop(
-        state.canonical,
-        ctx,
-        {
-          pluginHost: deps.pluginHost,
-          ...(dsBridge !== undefined
-            ? {
-                canHandleCall: (c) => c.name === dsBridge!.bridgedToolName,
-                fallbackExecutor: {
-                  execute: async (call, c) => ({
-                    type: 'tool_result',
-                    tool_use_id: call.id,
-                    content: await executeDeepSeekWebSearch(call, c, deps),
-                  }),
-                },
+      // 流式 agentic loop 必须共享**单次** clientAdaptor.encodeStream 调用，
+      // 否则 adaptor 的流内状态（如 OpenAI 的 openTools / finishEmitted）会在每帧重置，
+      // 导致 trailingTools 的 part.end 误判"未发过分片"而把 arguments 重复再发一遍（拼出 `{...}{...}`）。
+      let loopStreamSeq = 0;
+      const loopFrameQueue: StreamFrame[] = [];
+      let loopFrameNotify: (() => void) | undefined;
+      let loopStreamClosed = false;
+      let loopEncoderPromise: Promise<void> | undefined;
+      let loopEncoderError: unknown;
+
+      const startLoopEncoder = (): void => {
+        if (loopEncoderPromise !== undefined || clientAdaptor === undefined) return;
+        ensureLoopStreamSink();
+        const frames: AsyncIterable<StreamFrame> = {
+          async *[Symbol.asyncIterator]() {
+            for (;;) {
+              if (loopFrameQueue.length > 0) {
+                yield loopFrameQueue.shift()!;
+                continue;
               }
-            : {}),
-          runTurn: async (req) => {
-            const turnState: PipelineState = {
-              ...state,
-              canonical: req,
-              canonical_override: req,
-              response: undefined,
-              stream_events: undefined,
-              canonical_stream: undefined,
-              aggregated: undefined,
-            };
-            for (const id of ['S4', 'S5', 'S6', 'S7']) {
-              const stage = stageById.get(id);
-              if (stage === undefined) throw new Error(`未知阶段: ${id}`);
-              await stage.execute(turnState, deps);
+              if (loopStreamClosed) return;
+              await new Promise<void>((resolve) => {
+                loopFrameNotify = resolve;
+              });
             }
-            if (turnState.canonical_stream !== undefined) {
-              const turnEvents: CanonicalStreamEvent[] = [];
-              for await (const ev of turnState.canonical_stream) {
-                if (deps.sink.closed) break;
-                turnEvents.push(ev);
-                if (streamingLoop && clientAdaptor !== undefined) {
-                  if (ev.type === 'start' && !loopStreamStarted) {
-                    loopStreamStarted = true;
-                    ensureLoopStreamSink();
-                    for await (const wire of clientAdaptor.encodeStream(
-                      singleFrameStream(ev, ctx.request_id),
-                      ctx,
-                    )) {
-                      deps.sink.write(serializeWireEvent(wire));
-                    }
-                  } else if (
-                    ev.type === 'part.delta' &&
-                    (ev.delta.type === 'text' ||
-                      ev.delta.type === 'thinking' ||
-                      ev.delta.type === 'refusal')
-                  ) {
-                    if (ev.index > maxEmittedPartIndex) maxEmittedPartIndex = ev.index;
-                    ensureLoopStreamSink();
-                    for await (const wire of clientAdaptor.encodeStream(
-                      singleFrameStream(ev, ctx.request_id),
-                      ctx,
-                    )) {
-                      deps.sink.write(serializeWireEvent(wire));
+          },
+        };
+        loopEncoderPromise = (async () => {
+          for await (const wire of clientAdaptor.encodeStream(frames, ctx)) {
+            if (deps.sink.closed) break;
+            deps.sink.write(serializeWireEvent(wire));
+          }
+        })().catch((err) => {
+          loopEncoderError = err;
+        });
+      };
+
+      const pushLoopEvent = (ev: CanonicalStreamEvent): void => {
+        if (deps.sink.closed || clientAdaptor === undefined) return;
+        startLoopEncoder();
+        loopFrameQueue.push(eventToFrame(ev, ctx.request_id, loopStreamSeq));
+        loopStreamSeq += 1;
+        if (loopFrameNotify !== undefined) {
+          const notify = loopFrameNotify;
+          loopFrameNotify = undefined;
+          notify();
+        }
+      };
+
+      const closeLoopEncoder = async (rethrowError = true): Promise<void> => {
+        loopStreamClosed = true;
+        if (loopFrameNotify !== undefined) {
+          const notify = loopFrameNotify;
+          loopFrameNotify = undefined;
+          notify();
+        }
+        if (loopEncoderPromise !== undefined) {
+          await loopEncoderPromise;
+        }
+        if (rethrowError && loopEncoderError !== undefined) {
+          throw loopEncoderError;
+        }
+      };
+
+      const pluginToolNames = new Set<string>();
+      for (const p of deps.pluginHost.toolSide(ctx)) {
+        for (const t of p.manifest.tools ?? []) {
+          pluginToolNames.add(t.name);
+        }
+      }
+
+      let loopResult: Awaited<ReturnType<typeof runToolLoop>>;
+      try {
+        loopResult = await runToolLoop(
+          state.canonical,
+          ctx,
+          {
+            pluginHost: deps.pluginHost,
+            ...(dsBridge !== undefined
+              ? {
+                  canHandleCall: (c) => c.name === dsBridge!.bridgedToolName,
+                  fallbackExecutor: {
+                    execute: async (call, c) => ({
+                      type: 'tool_result',
+                      tool_use_id: call.id,
+                      content: await executeDeepSeekWebSearch(call, c, deps),
+                    }),
+                  },
+                }
+              : pluginToolNames.size > 0
+                ? { canHandleCall: (c) => pluginToolNames.has(c.name) }
+                : {}),
+            runTurn: async (req) => {
+              const turnState: PipelineState = {
+                ...state,
+                canonical: req,
+                canonical_override: req,
+                response: undefined,
+                stream_events: undefined,
+                canonical_stream: undefined,
+                aggregated: undefined,
+              };
+              for (const id of ['S4', 'S5', 'S6', 'S7']) {
+                const stage = stageById.get(id);
+                if (stage === undefined) throw new Error(`未知阶段: ${id}`);
+                await stage.execute(turnState, deps);
+              }
+              if (turnState.canonical_stream !== undefined) {
+                const turnEvents: CanonicalStreamEvent[] = [];
+                for await (const ev of turnState.canonical_stream) {
+                  if (deps.sink.closed) break;
+                  turnEvents.push(ev);
+                  if (streamingLoop && clientAdaptor !== undefined) {
+                    if (ev.type === 'start' && !loopStreamStarted) {
+                      loopStreamStarted = true;
+                      pushLoopEvent(ev);
+                    } else if (
+                      ev.type === 'part.delta' &&
+                      (ev.delta.type === 'text' ||
+                        ev.delta.type === 'thinking' ||
+                        ev.delta.type === 'refusal')
+                    ) {
+                      if (ev.index > maxEmittedPartIndex) maxEmittedPartIndex = ev.index;
+                      pushLoopEvent(ev);
                     }
                   }
                 }
+                turnState.stream_events = turnEvents;
+                if (turnState.response === undefined) {
+                  turnState.response =
+                    turnState.aggregated ?? aggregateEvents(turnEvents, ctx.request_id);
+                }
+                if (
+                  turnState.usage === undefined ||
+                  Object.keys(turnState.usage.units).length === 0
+                ) {
+                  turnState.usage = turnState.response.usage;
+                }
+                turnState.finish_reason =
+                  turnState.finish_reason ??
+                  (turnState.response.finish_reason as PipelineState['finish_reason']);
               }
-              turnState.stream_events = turnEvents;
-              if (turnState.response === undefined) {
-                turnState.response =
-                  turnState.aggregated ?? aggregateEvents(turnEvents, ctx.request_id);
-              }
-              if (
-                turnState.usage === undefined ||
-                Object.keys(turnState.usage.units).length === 0
-              ) {
-                turnState.usage = turnState.response.usage;
-              }
-              turnState.finish_reason =
-                turnState.finish_reason ??
-                (turnState.response.finish_reason as PipelineState['finish_reason']);
-            }
-            // 把这一轮的产物合并回主 state（S8/S9/S10 只跑一次）
-            state.turns = turnState.turns;
-            state.usage = turnState.usage;
-            state.response = turnState.response;
-            state.finish_reason = turnState.finish_reason;
-            state.stream_events = turnState.stream_events;
-            state.aggregated = turnState.aggregated;
-            state.final_response = turnState.final_response;
-            state.upstream_chunks = turnState.upstream_chunks;
-            state.upstream = turnState.upstream;
-            state.upstream_status = turnState.upstream_status;
-            state.ttfb_ms = turnState.ttfb_ms;
-            state.sniffer = turnState.sniffer;
-            state.diagnostics.push(...turnState.diagnostics);
-            state.dropped_capabilities.push(...turnState.dropped_capabilities);
-            return turnState.response ?? (turnState.final_response as CanonicalResponseEnvelope);
+              // 把这一轮的产物合并回主 state（S8/S9/S10 只跑一次）
+              state.turns = turnState.turns;
+              state.usage = turnState.usage;
+              state.response = turnState.response;
+              state.finish_reason = turnState.finish_reason;
+              state.stream_events = turnState.stream_events;
+              state.aggregated = turnState.aggregated;
+              state.final_response = turnState.final_response;
+              state.upstream_chunks = turnState.upstream_chunks;
+              state.upstream = turnState.upstream;
+              state.upstream_status = turnState.upstream_status;
+              state.ttfb_ms = turnState.ttfb_ms;
+              state.sniffer = turnState.sniffer;
+              state.diagnostics.push(...turnState.diagnostics);
+              state.dropped_capabilities.push(...turnState.dropped_capabilities);
+              return turnState.response ?? (turnState.final_response as CanonicalResponseEnvelope);
+            },
           },
-        },
-        maxTurns,
-      );
+          maxTurns,
+        );
+      } catch (err) {
+        await closeLoopEncoder(false);
+        throw err;
+      }
       state.turns = loopResult.turns;
       state.response = loopResult.response;
       state.final_response = loopResult.response;
@@ -375,30 +449,23 @@ export class PipelineRunner {
           const partIndex = baseToolIndex + i;
           const rawArgs =
             t.raw_arguments ?? (typeof t.input === 'string' ? t.input : JSON.stringify(t.input));
-          for (const ev of [
-            {
-              type: 'part.begin' as const,
+          pushLoopEvent({
+            type: 'part.begin',
+            index: partIndex,
+            part: { type: 'tool_use', id: t.id, name: t.name, input: {} },
+          });
+          if (rawArgs !== '') {
+            pushLoopEvent({
+              type: 'part.delta',
               index: partIndex,
-              part: { type: 'tool_use' as const, id: t.id, name: t.name, input: {} },
-            },
-            {
-              type: 'part.delta' as const,
-              index: partIndex,
-              delta: { type: 'tool_input_json' as const, partial_json: rawArgs },
-            },
-            {
-              type: 'part.end' as const,
-              index: partIndex,
-              part: t,
-            },
-          ]) {
-            for await (const wire of clientAdaptor.encodeStream(
-              singleFrameStream(ev, ctx.request_id),
-              ctx,
-            )) {
-              deps.sink.write(serializeWireEvent(wire));
-            }
+              delta: { type: 'tool_input_json', partial_json: rawArgs },
+            });
           }
+          pushLoopEvent({
+            type: 'part.end',
+            index: partIndex,
+            part: t,
+          });
         }
         const finalUsage = state.usage ?? loopResult.response.usage;
         const tailEvents: CanonicalStreamEvent[] = [
@@ -417,13 +484,9 @@ export class PipelineRunner {
         ];
         for (const ev of tailEvents) {
           if (deps.sink.closed) break;
-          for await (const wire of clientAdaptor.encodeStream(
-            singleFrameStream(ev, ctx.request_id),
-            ctx,
-          )) {
-            deps.sink.write(serializeWireEvent(wire));
-          }
+          pushLoopEvent(ev);
         }
+        await closeLoopEncoder(true);
         await run('S9');
         await run('S10');
         return;
@@ -587,6 +650,7 @@ export class PipelineRunner {
         headers: {
           'content-type': 'application/json',
           'x-request-id': ctx.request_id,
+          ...errorOriginHeaders(state.short_circuit_error),
         },
         body: JSON.stringify(body),
       };
@@ -633,6 +697,23 @@ export class PipelineRunner {
     state.error = canonical;
     state.status = 'error';
 
+    // 记录失败日志：尤其是 internal_error 与流式半途中断，避免 journald 中完全无迹可寻
+    if (canonical.code === 'internal_error' || canonical.http_status >= 500 || state.bytes_written) {
+      deps.logger.error('pipeline failure', {
+        request_id: ctx.request_id,
+        client_format: ctx.client_format,
+        provider_format: ctx.provider_format,
+        access_path: ctx.route?.access_path,
+        model: ctx.route?.model ?? state.shallow?.model,
+        code: canonical.code,
+        http_status: canonical.http_status,
+        origin: canonical.origin ?? 'gateway',
+        bytes_written: state.bytes_written,
+        error_message: canonical.message,
+        ...(err instanceof Error && err.stack !== undefined ? { stack: err.stack } : {}),
+      });
+    }
+
     // onError 是横切点：任意阶段出错都会调用，且**不改变控制流**（30 §3）
     await deps.pluginHost.notifyError(canonical, ctx);
 
@@ -650,17 +731,48 @@ export class PipelineRunner {
       deps.sink.start(canonical.http_status, {
         'content-type': 'application/json',
         'x-request-id': ctx.request_id,
+        ...errorOriginHeaders(canonical),
       });
       deps.sink.write(JSON.stringify(body));
       state.bytes_written = true;
-    } else {
-      // 已出字节：只能发一个 SSE error 帧（20 §S8 / §S5 流式空闲超时的杀流姿势）
-      deps.sink.write(
-        `event: error\ndata: ${JSON.stringify({
-          error: { message: canonical.message, type: canonical.code, code: canonical.code },
-          fatal: true,
-        })}\n\n`,
-      );
+    } else if (!deps.sink.closed) {
+      // 已出字节：优先经由客户端 adaptor 编码协议合法的流式错误帧
+      // （如 openai.responses 的 `response.failed`、anthropic 的 `type:"error"`、gemini 的 `error`），
+      // 避免向期望顶层 `type` 字段的客户端发出无 `type` 的裸帧导致 "chunk type not found"。
+      let emitted = false;
+      const clientAdaptor = state.clientAdaptor;
+      if (clientAdaptor !== undefined) {
+        try {
+          const errFrame: StreamFrame = {
+            event: 'error',
+            seq: 0,
+            request_id: ctx.request_id,
+            kind: 'chat',
+            data: { error: canonical, fatal: true },
+            ts: deps.clock.now(),
+          };
+          async function* singleErrorFrame(): AsyncIterable<StreamFrame> {
+            yield errFrame;
+          }
+          for await (const wire of clientAdaptor.encodeStream(singleErrorFrame(), ctx)) {
+            if (deps.sink.closed) break;
+            deps.sink.write(serializeWireEvent(wire));
+            emitted = true;
+          }
+        } catch {
+          // 错误帧编码本身失败时回退到通用 SSE error 帧
+        }
+      }
+      if (!emitted && !deps.sink.closed) {
+        deps.sink.write(
+          `event: error\ndata: ${JSON.stringify({
+            type: 'error',
+            error: { message: canonical.message, type: canonical.code, code: canonical.code },
+            origin: canonical.origin ?? 'gateway',
+            fatal: true,
+          })}\n\n`,
+        );
+      }
     }
 
     // S10 仍然要跑：失败也要记账（status = "error"）

@@ -247,20 +247,52 @@ export function decodeUpstreamModelsResponse(raw: unknown): DecodedUpstreamModel
     return { data, looksLikeList: true };
   }
 
-  // Gemini generateContent 形态: { models: [{ name: "models/...", displayName, ... }] }
+  // Gemini generateContent / ChatGPT Codex 形态: { models: [{ name/id/slug, ... }] }
   if (Array.isArray(obj['models'])) {
     const data: UpstreamModelDto[] = [];
     for (const item of obj['models']) {
       const rec = asObj(item);
       if (rec === undefined) continue;
+      if (rec['supported_in_api'] === false) continue;
       const rawName = typeof rec['name'] === 'string' ? rec['name'] : undefined;
-      const rawId = typeof rec['id'] === 'string' ? rec['id'] : rawName?.replace(/^models\//, '');
+      const rawId =
+        typeof rec['id'] === 'string' && rec['id'] !== ''
+          ? rec['id']
+          : typeof rec['slug'] === 'string' && rec['slug'] !== ''
+            ? rec['slug']
+            : rawName?.replace(/^models\//, '');
       if (rawId === undefined || rawId === '') continue;
       const dto: UpstreamModelDto = { id: rawId };
       if (typeof rec['displayName'] === 'string') dto.name = rec['displayName'];
+      else if (typeof rec['display_name'] === 'string') dto.name = rec['display_name'];
+      else if (typeof rec['title'] === 'string') dto.name = rec['title'];
       if (typeof rec['inputTokenLimit'] === 'number') dto.context_window = rec['inputTokenLimit'];
+      else if (typeof rec['context_window'] === 'number') dto.context_window = rec['context_window'];
+      else if (typeof rec['max_tokens'] === 'number') dto.context_window = rec['max_tokens'];
       if (typeof rec['outputTokenLimit'] === 'number') {
         dto.max_output_tokens = rec['outputTokenLimit'];
+      }
+      if (Array.isArray(rec['input_modalities'])) {
+        const mods = dedupeModalities(rec['input_modalities'], normalizeInputModality);
+        if (mods.length > 0) dto.input_modalities = mods;
+      }
+      if (Array.isArray(rec['supported_reasoning_levels'])) {
+        const levels = rec['supported_reasoning_levels']
+          .map((entry) => {
+            if (typeof entry === 'string') return entry;
+            const eObj = asObj(entry);
+            return typeof eObj?.['effort'] === 'string' ? eObj['effort'] : undefined;
+          })
+          .filter((l): l is string => l !== undefined && l !== '');
+        if (levels.length > 0) {
+          dto.reasoning = true;
+          dto.effort = {
+            levels,
+            ...(typeof rec['default_reasoning_level'] === 'string'
+              ? { default: rec['default_reasoning_level'] }
+              : {}),
+          };
+        }
       }
       data.push(dto);
     }
@@ -340,18 +372,31 @@ export function createProviderModelsPort(deps: ProviderModelsPortDeps): Provider
     async fetch(
       input: ProviderModelsRequest,
     ): Promise<ProviderModelsResponse | ProviderModelsFailure> {
-      const path = modelsPathForDialect(input.dialect, input.path);
+      const isCodex = isCodexBaseUrl(input.base_url);
+      const path =
+        (input.path === undefined || input.path === '') && isCodex
+          ? '/codex/models?client_version=0.999.0'
+          : modelsPathForDialect(input.dialect, input.path);
 
       // ---- 鉴权头 ----
       // 预览模式：key 来自请求体的 `api_key`，只在这一个函数栈里存在；
       // 已存模式：从凭据解析器拿（env / keyring 两档，Phase 1 不读加密库）。
       let authHeaders: Record<string, string>;
+      let savedAccessPath: string | undefined;
       if (input.api_key !== undefined && input.api_key !== '') {
         const oauth = parseOAuthSecret(input.api_key);
         const token = oauth ? oauth.access_token : input.api_key;
         authHeaders = authHeadersForDialect(input.dialect, token);
+        if (oauth?.provider === 'openai-codex' || isCodex) {
+          if (oauth?.account_id !== undefined && oauth.account_id !== '') {
+            authHeaders['chatgpt-account-id'] = oauth.account_id;
+          }
+          authHeaders['OpenAI-Beta'] = 'responses=experimental';
+          authHeaders['originator'] = 'codex_cli_rs';
+        }
       } else {
         const accessPath = `${input.provider_id}.${input.dialect.replace('.', '-')}`;
+        savedAccessPath = accessPath;
         try {
           const resolved = await credentialResolver.headersFor(
             accessPath,
@@ -394,6 +439,17 @@ export function createProviderModelsPort(deps: ProviderModelsPortDeps): Provider
       let bodyText: string;
       try {
         ({ status, bodyText } = await sendOnce(path));
+        if (status === 401 && savedAccessPath !== undefined) {
+          const refreshed = await credentialResolver.forceRefreshOAuth?.(savedAccessPath);
+          if (refreshed) {
+            const resolved = await credentialResolver.headersFor(
+              savedAccessPath,
+              deps.systemContext(savedAccessPath),
+            );
+            authHeaders = resolved.headers;
+            ({ status, bodyText } = await sendOnce(path));
+          }
+        }
         // 部分 OpenAI 兼容节点（如 MiMo）base_url 只填 host、模型清单挂在 /v1/models；
         // /models 404 时自动回退试一次 /v1/models（仅在未显式指定 path 且 base_url 末尾无 /vN 时）
         if (
@@ -459,6 +515,16 @@ export function createProviderModelsPort(deps: ProviderModelsPortDeps): Provider
       };
     },
   };
+}
+
+function isCodexBaseUrl(baseUrl: string | undefined): boolean {
+  if (baseUrl === undefined || baseUrl === '') return false;
+  try {
+    const u = new URL(baseUrl);
+    return u.hostname.toLowerCase() === 'chatgpt.com' && u.pathname.includes('/backend-api');
+  } catch {
+    return false;
+  }
 }
 
 /**

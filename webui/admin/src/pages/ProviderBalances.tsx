@@ -344,6 +344,11 @@ function BalanceBriefCard({
             {s.balance?.toFixed(2)} {s.currency ?? ''}
           </span>
         </div>
+        {s.granted_balance !== undefined && s.granted_balance > 0 && (
+          <div className="ag-secondary ag-mono ag-tabular" style={{ fontSize: 11 }}>
+            含赠金 {s.granted_balance.toFixed(2)}
+          </div>
+        )}
         {cashProjection ? (
           <div
             className="ag-mono ag-tabular"
@@ -580,6 +585,7 @@ export function ProviderBalancesPage(): React.JSX.Element {
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [refreshingOne, setRefreshingOne] = useState<string | null>(null);
   const [probingIds, setProbingIds] = useState<Set<string>>(() => new Set());
+  const [revealedOrder, setRevealedOrder] = useState<string[]>([]);
   const [refreshProgress, setRefreshProgress] = useState<{ done: number; total: number } | null>(
     null,
   );
@@ -592,6 +598,7 @@ export function ProviderBalancesPage(): React.JSX.Element {
     const runId = ++runIdRef.current;
     if (doRefresh) {
       setRefreshing(true);
+      setRevealedOrder([]);
     } else {
       setLoading(true);
     }
@@ -604,11 +611,14 @@ export function ProviderBalancesPage(): React.JSX.Element {
       if (runIdRef.current !== runId) return;
 
       const baseSnapshots = telRes.snapshots ?? {};
-      setSnapshots(baseSnapshots);
       setProviders(pRes.items);
       setLoading(false);
 
-      if (!doRefresh) return;
+      if (!doRefresh) {
+        setSnapshots(baseSnapshots);
+        setRevealedOrder(Object.keys(baseSnapshots));
+        return;
+      }
 
       const targetIds = Array.from(
         new Set([
@@ -620,11 +630,14 @@ export function ProviderBalancesPage(): React.JSX.Element {
       if (targetIds.length === 0) {
         const res = await adminApi.refreshRoutingTelemetry();
         if (runIdRef.current !== runId) return;
-        setSnapshots(res.snapshots ?? {});
+        const nextSnaps = res.snapshots ?? {};
+        setSnapshots(nextSnaps);
+        setRevealedOrder(Object.keys(nextSnaps));
         return;
       }
 
       let done = 0;
+      setSnapshots({});
       setProbingIds(new Set(targetIds));
       setRefreshProgress({ done: 0, total: targetIds.length });
 
@@ -633,9 +646,13 @@ export function ProviderBalancesPage(): React.JSX.Element {
           try {
             const res = await adminApi.refreshRoutingTelemetry(pid);
             if (runIdRef.current !== runId) return;
-            if (res.snapshots) {
-              setSnapshots((prev) => ({ ...prev, ...res.snapshots }));
+            const snap = res.snapshots?.[pid];
+            if (snap !== undefined) {
+              setSnapshots((prev) => ({ ...prev, [pid]: snap }));
+              setRevealedOrder((prev) => (prev.includes(pid) ? prev : [...prev, pid]));
             }
+          } catch {
+            // 单个渠道探测失败不阻塞其余卡片逐个弹出
           } finally {
             if (runIdRef.current !== runId) return;
             done += 1;
@@ -670,8 +687,10 @@ export function ProviderBalancesPage(): React.JSX.Element {
     setRefreshingOne(pid);
     try {
       const res = await adminApi.refreshRoutingTelemetry(pid);
-      if (res.snapshots) {
-        setSnapshots((prev) => ({ ...prev, ...res.snapshots }));
+      const snap = res.snapshots?.[pid];
+      if (snap !== undefined) {
+        setSnapshots((prev) => ({ ...prev, [pid]: snap }));
+        setRevealedOrder((prev) => (prev.includes(pid) ? prev : [...prev, pid]));
       }
     } catch (err) {
       setError(
@@ -694,11 +713,13 @@ export function ProviderBalancesPage(): React.JSX.Element {
     return map;
   }, [providers]);
 
-  // 忽略不支持余额/配额且没有任何实测用量的服务商或密钥；正在探测且暂无上游数据的渠道待就绪后再浮出
+  // 渐进展示：加载成功一个弹出一张，按完成先后顺次落位，避免旧卡片先全弹出来再干等
   const visibleCards = useMemo(() => {
+    const orderIndex = new Map<string, number>();
+    revealedOrder.forEach((id, idx) => orderIndex.set(id, idx));
     return Object.values(snapshots)
       .filter((s) => {
-        if (probingIds.has(s.provider) && !hasUpstreamQuotaData(s)) {
+        if (probingIds.has(s.provider)) {
           return false;
         }
         if (s.quota_status === 'unauthorized') {
@@ -714,8 +735,15 @@ export function ProviderBalancesPage(): React.JSX.Element {
           s.window_5h.requests > 0
         );
       })
-      .sort((a, b) => a.provider.localeCompare(b.provider));
-  }, [snapshots, probingIds]);
+      .sort((a, b) => {
+        const ia = orderIndex.get(a.provider);
+        const ib = orderIndex.get(b.provider);
+        if (ia !== undefined && ib !== undefined) return ia - ib;
+        if (ia !== undefined) return -1;
+        if (ib !== undefined) return 1;
+        return a.provider.localeCompare(b.provider);
+      });
+  }, [snapshots, probingIds, revealedOrder]);
 
   const selectedSnapshot = selectedId ? snapshots[selectedId] : undefined;
   const selectedTitle = selectedSnapshot

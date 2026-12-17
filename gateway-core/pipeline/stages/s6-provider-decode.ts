@@ -18,9 +18,15 @@ import type {
   CanonicalStreamEvent,
   CanonicalUsage,
   FinishReason,
+  Part,
   StreamPart,
 } from '../../../ir/index.js';
-import { asChatResponsePayload, createCanonicalError, emptyUsage } from '../../../ir/index.js';
+import {
+  asChatResponsePayload,
+  createCanonicalError,
+  emptyUsage,
+  IR_VERSION,
+} from '../../../ir/index.js';
 import { IncrementalUsageSniffer, type UsageSnifferOptions } from '../usage-sniffer.js';
 
 export class S6ProviderDecode implements Stage {
@@ -104,6 +110,8 @@ export class S6ProviderDecode implements Stage {
         upstream.chunks,
         () => deps.sink.closed,
         rawChunks,
+        ctx.request_id,
+        () => ctx.abort_signal?.aborted === true,
       );
 
       async function* decodeLive(): AsyncGenerator<CanonicalStreamEvent> {
@@ -129,7 +137,72 @@ export class S6ProviderDecode implements Stage {
     }
 
     // 非流式
+    // 若客户端要求非流式，但 provider 强制上游走流式（如 ChatGPT Codex），则消费上游 SSE 并聚合成非流式响应。
+    if (!ctx.fast_path && upstream.chunks !== undefined) {
+      const rawChunks: string[] = [];
+      state.upstream_chunks = rawChunks;
+      const sseBlocks = readSseBlocksIncremental(
+        upstream.chunks,
+        () => deps.sink.closed,
+        rawChunks,
+        ctx.request_id,
+        () => ctx.abort_signal?.aborted === true,
+      );
+      const events: CanonicalStreamEvent[] = [];
+      for await (const frame of providerAdaptor.decodeStream(sseBlocks, ctx)) {
+        const ev = frameToEvent(frame);
+        if (ev.type === 'error') {
+          throw ev.error;
+        }
+        events.push(ev);
+      }
+      const response = aggregateStreamEventsToResponse(
+        events,
+        ctx.request_id,
+        ctx.provider_format,
+        ctx.route.model,
+      );
+      state.response = response;
+      state.usage = response.usage;
+      state.finish_reason = response.finish_reason as State['finish_reason'];
+      for (const w of response.warnings) ctx.warn(w);
+      ctx.recordStage(
+        this.id,
+        deps.clock.now() - started,
+        `slow:aggregateStream(events=${events.length})`,
+      );
+      deps.metrics.increment('pipeline.stage', 1, { stage: this.id, mode: 'slow' });
+      return;
+    }
+
     const bodyText = upstream.body?.toString('utf8') ?? '';
+    if (!ctx.fast_path) {
+      const trimmedBody = bodyText.trimStart();
+      if (trimmedBody.startsWith('event:') || trimmedBody.startsWith('data:')) {
+        const events = await collectEvents(providerAdaptor, bodyText, ctx);
+        const errEv = events.find((e) => e.type === 'error');
+        if (errEv !== undefined && errEv.type === 'error') {
+          throw errEv.error;
+        }
+        const response = aggregateStreamEventsToResponse(
+          events,
+          ctx.request_id,
+          ctx.provider_format,
+          ctx.route.model,
+        );
+        state.response = response;
+        state.usage = response.usage;
+        state.finish_reason = response.finish_reason as State['finish_reason'];
+        for (const w of response.warnings) ctx.warn(w);
+        ctx.recordStage(
+          this.id,
+          deps.clock.now() - started,
+          `slow:aggregateStreamBody(events=${events.length})`,
+        );
+        deps.metrics.increment('pipeline.stage', 1, { stage: this.id, mode: 'slow' });
+        return;
+      }
+    }
     if (ctx.fast_path) {
       // fast path 非流式：只抽 usage（finish_reason 归一见 §4.3）
       let parsed: unknown;
@@ -186,24 +259,41 @@ async function* readSseBlocksIncremental(
   chunks: AsyncIterable<Buffer> | undefined,
   isClosed: () => boolean,
   rawChunks: string[],
+  requestId: string,
+  isClientAborted: () => boolean,
 ): AsyncGenerator<string> {
   if (chunks === undefined) return;
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
-  for await (const chunk of chunks) {
-    if (isClosed()) break;
-    const decoded = decoder.decode(chunk, { stream: true });
-    rawChunks.push(decoded);
-    buffer += decoded.replace(/\r\n/g, '\n');
-    for (;;) {
-      const boundaryIdx = buffer.indexOf('\n\n');
-      if (boundaryIdx === -1) break;
-      const block = buffer.slice(0, boundaryIdx);
-      buffer = buffer.slice(boundaryIdx + 2);
-      if (block.trim() !== '') {
-        yield block;
+  try {
+    for await (const chunk of chunks) {
+      if (isClosed()) break;
+      const decoded = decoder.decode(chunk, { stream: true });
+      rawChunks.push(decoded);
+      buffer += decoded.replace(/\r\n/g, '\n');
+      for (;;) {
+        const boundaryIdx = buffer.indexOf('\n\n');
+        if (boundaryIdx === -1) break;
+        const block = buffer.slice(0, boundaryIdx);
+        buffer = buffer.slice(boundaryIdx + 2);
+        if (block.trim() !== '') {
+          yield block;
+        }
       }
     }
+  } catch (err) {
+    if (isClientAborted() || isClosed()) {
+      throw createCanonicalError('upstream_error', '客户端已断开连接，中止上游流', requestId, {
+        http_status: 499,
+        retryable: false,
+      });
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    throw createCanonicalError('upstream_error', `上游流读取中断: ${message}`, requestId, {
+      http_status: 502,
+      retryable: true,
+      origin: 'upstream',
+    });
   }
   const tail = decoder.decode();
   if (tail !== '') {
@@ -284,6 +374,157 @@ export function synthesizeStreamEventsFromResponse(
     usage: response.usage,
   });
   return events;
+}
+
+/**
+ * 将流式 CanonicalStreamEvent 序列聚合为单个非流式 CanonicalResponseEnvelope。
+ *
+ * 用于「客户端请求 stream: false，但上游强制要求 stream: true（如 ChatGPT Codex）」的场景。
+ */
+export function aggregateStreamEventsToResponse(
+  events: readonly CanonicalStreamEvent[],
+  requestId: string,
+  sourceProvider: string,
+  fallbackModel: string,
+): CanonicalResponseEnvelope {
+  let model = fallbackModel;
+  let usage: CanonicalUsage = emptyUsage('provider');
+  let finishReason: FinishReason = 'stop';
+
+  type AccPart =
+    | { type: 'text'; text: string }
+    | { type: 'thinking'; thinking: string }
+    | { type: 'refusal'; reason: string }
+    | { type: 'tool_use'; id: string; name: string; raw_arguments: string; input?: unknown };
+
+  const partMap = new Map<number, AccPart>();
+  const orderedIndices: number[] = [];
+  const ensureIndex = (idx: number): void => {
+    if (!orderedIndices.includes(idx)) orderedIndices.push(idx);
+  };
+
+  for (const ev of events) {
+    if (ev.type === 'start') {
+      if (ev.message.model !== undefined && ev.message.model !== '') {
+        model = ev.message.model;
+      }
+    } else if (ev.type === 'part.begin') {
+      ensureIndex(ev.index);
+      if (ev.part.type === 'tool_use') {
+        partMap.set(ev.index, {
+          type: 'tool_use',
+          id: ev.part.id,
+          name: ev.part.name,
+          raw_arguments: ev.part.raw_arguments ?? '',
+          input: ev.part.input,
+        });
+      }
+    } else if (ev.type === 'part.delta') {
+      ensureIndex(ev.index);
+      const existing = partMap.get(ev.index);
+      if (ev.delta.type === 'text') {
+        if (existing?.type === 'text') {
+          existing.text += ev.delta.text;
+        } else {
+          partMap.set(ev.index, { type: 'text', text: ev.delta.text });
+        }
+      } else if (ev.delta.type === 'thinking') {
+        if (existing?.type === 'thinking') {
+          existing.thinking += ev.delta.thinking;
+        } else {
+          partMap.set(ev.index, { type: 'thinking', thinking: ev.delta.thinking });
+        }
+      } else if (ev.delta.type === 'refusal') {
+        if (existing?.type === 'refusal') {
+          existing.reason += ev.delta.refusal;
+        } else {
+          partMap.set(ev.index, { type: 'refusal', reason: ev.delta.refusal });
+        }
+      } else if (ev.delta.type === 'tool_input_json') {
+        if (existing?.type === 'tool_use') {
+          existing.raw_arguments += ev.delta.partial_json;
+        }
+      }
+    } else if (ev.type === 'part.end') {
+      ensureIndex(ev.index);
+      if (ev.part.type === 'tool_use') {
+        const existing = partMap.get(ev.index);
+        partMap.set(ev.index, {
+          type: 'tool_use',
+          id: ev.part.id,
+          name: ev.part.name,
+          raw_arguments:
+            ev.part.raw_arguments ??
+            (existing?.type === 'tool_use' ? existing.raw_arguments : ''),
+          input: ev.part.input,
+        });
+      }
+    } else if (ev.type === 'usage') {
+      if (Object.keys(ev.usage.units).length > 0) usage = ev.usage;
+    } else if (ev.type === 'finish') {
+      finishReason = ev.finish_reason;
+      if (ev.usage !== undefined && Object.keys(ev.usage.units).length > 0) {
+        usage = ev.usage;
+      }
+    }
+  }
+
+  const parts: Part[] = [];
+  for (const idx of orderedIndices) {
+    const acc = partMap.get(idx);
+    if (acc === undefined) continue;
+    if (acc.type === 'text') {
+      if (acc.text !== '') parts.push({ type: 'text', text: acc.text });
+    } else if (acc.type === 'thinking') {
+      if (acc.thinking !== '') parts.push({ type: 'thinking', thinking: acc.thinking });
+    } else if (acc.type === 'refusal') {
+      if (acc.reason !== '') parts.push({ type: 'refusal', reason: acc.reason });
+    } else if (acc.type === 'tool_use') {
+      let parsedInput: Record<string, unknown> = {};
+      if (acc.raw_arguments !== '') {
+        try {
+          const parsed = JSON.parse(acc.raw_arguments) as unknown;
+          if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+            parsedInput = parsed as Record<string, unknown>;
+          }
+        } catch {
+          // 保持空对象，raw_arguments 原样保留
+        }
+      } else if (
+        typeof acc.input === 'object' &&
+        acc.input !== null &&
+        !Array.isArray(acc.input)
+      ) {
+        parsedInput = acc.input as Record<string, unknown>;
+      }
+      parts.push({
+        type: 'tool_use',
+        id: acc.id,
+        name: acc.name,
+        input: parsedInput,
+        ...(acc.raw_arguments !== '' ? { raw_arguments: acc.raw_arguments } : {}),
+      });
+    }
+  }
+
+  return {
+    ir_version: IR_VERSION,
+    kind: 'chat',
+    request_id: requestId,
+    usage,
+    finish_reason: finishReason,
+    payload: {
+      model,
+      message: {
+        role: 'assistant',
+        parts,
+      },
+    },
+    warnings: [],
+    raw: {
+      source_provider: sourceProvider,
+    },
+  };
 }
 
 /** 用 codec 的 decodeStream 把 SSE 文本折叠成 CanonicalStreamEvent。 */

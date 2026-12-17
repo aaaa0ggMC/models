@@ -60,6 +60,11 @@ import {
   MiMoBalanceClient,
 } from './providers/mimo/index.js';
 import { createOpenAICodexProfile } from './providers/openai-codex/profile.js';
+import {
+  createSubscriptionQuotaEndpoint,
+  type SubscriptionQuotaEndpointPort,
+} from './http/subscription-quota-endpoint.js';
+import { createOpenRouterProfile } from './providers/openrouter/index.js';
 import type { DeepSeekModelsResponse, DiscoveryRefreshResult } from './providers/deepseek/index.js';
 import type { MiMoModelsResponse } from './providers/mimo/index.js';
 import type { ProviderProfileRegistry } from './di/index.js';
@@ -70,6 +75,7 @@ import type { PluginHost } from './plugins/host.js';
 import { RedactingPluginHost } from './plugins/redaction-host.js';
 import { ToolCallRecorder } from './plugins/tool-recorder.js';
 import { createAgentAdminPlugin } from './plugins/agent-admin.js';
+import { createBuiltinDataPlanePlugins } from './plugins/builtin/index.js';
 import { AgentConfigHub, agentRedactionConfig } from './config/agent.js';
 import { EncryptedAgentHistoryStore } from './admin/agent-history.js';
 import type { AgentChatDeps } from './admin/agent-chat.js';
@@ -188,6 +194,10 @@ export interface GatewayOptions {
   usageSink?: UsageSink;
   /** 要注册的插件。 */
   plugins?: Array<{ plugin: Plugin; config?: unknown }>;
+  /** 可选：插件持久化 KV（默认内存 KV；生产可注入 SqlitePluginKV）。 */
+  pluginKv?: KVNamespace;
+  /** 是否自动装配内置数据面插件（默认生产/开发开启，test 模式关闭以免影响存量 fast-path 单测）。 */
+  enableBuiltinDataPlanePlugins?: boolean;
   /** 路由表（别名 → attempt）。 */
   routeTable?: RouteTable;
   /** 能力矩阵条目。 */
@@ -406,6 +416,7 @@ export interface Gateway {
   toolEndpoints: ToolEndpoints;
   /** OpenAI 兼容音频端点（`/v1/audio/*`；与 toolEndpoints 共用同一批上游客户端）。 */
   audioEndpoints: AudioEndpoints;
+  subscriptionQuotaEndpoints: SubscriptionQuotaEndpointPort;
   /**
    * 模态端点（image / embedding / decision；不跑 pipeline）。
    *
@@ -617,6 +628,7 @@ export function createDefaultProviderProfiles(): ProviderProfileRegistry {
   registry.register(createDeepSeekProfile());
   registry.register(createMiMoProfile());
   registry.register(createOpenAICodexProfile());
+  registry.register(createOpenRouterProfile());
   return registry;
 }
 
@@ -1072,7 +1084,7 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
     metrics,
     clock,
     currentUsage: () => ({ units: {}, source: 'provider' }),
-    kv: new MemoryKVNamespace(),
+    kv: options.pluginKv ?? new MemoryKVNamespace(),
   };
   const pluginHost = new DefaultPluginHost(services, config.pluginTimeoutMs);
   for (const { plugin, config: pluginConfig } of options.plugins ?? []) {
@@ -1247,14 +1259,23 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
       path: string,
       extraHeaders: Record<string, string> = {},
     ): Promise<{ status: number; data?: Record<string, unknown> }> => {
-      const { headers } = await credentialResolver.headersFor(accessPath, systemProbeCtx(clock));
-      const res = await transport.send({
-        method: 'GET',
-        base_url: baseUrl,
-        path,
-        headers: { accept: 'application/json', ...headers, ...extraHeaders },
-        stream: false,
-      });
+      const sendReq = async () => {
+        const { headers } = await credentialResolver.headersFor(accessPath, systemProbeCtx(clock));
+        return transport.send({
+          method: 'GET',
+          base_url: baseUrl,
+          path,
+          headers: { accept: 'application/json', ...headers, ...extraHeaders },
+          stream: false,
+        });
+      };
+      let res = await sendReq();
+      if (res.status === 401) {
+        const refreshed = await credentialResolver.forceRefreshOAuth?.(accessPath);
+        if (refreshed) {
+          res = await sendReq();
+        }
+      }
       if (res.status < 200 || res.status >= 300 || res.body === undefined) {
         return { status: res.status };
       }
@@ -1490,8 +1511,21 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
               ...(resetAt === undefined ? {} : { reset_at: resetAt }),
             };
           };
-          const h5 = parseWin(primary);
-          const weekly = parseWin(secondary);
+          const primaryWin = parseWin(primary);
+          const secondaryWin = parseWin(secondary);
+          // ChatGPT Pro Lite 等套餐只有一个 7 天窗口（limit_window_seconds=604800）挂在 primary_window 下：
+          // 按窗口时长归类（>= 24h 归 weekly，否则归 h5），避免把周窗口误标为 5h 短窗口。
+          let h5 = primaryWin;
+          let weekly = secondaryWin;
+          if (
+            primaryWin !== undefined &&
+            secondaryWin === undefined &&
+            primaryWin.limit_window_seconds !== undefined &&
+            primaryWin.limit_window_seconds >= 86400
+          ) {
+            h5 = undefined;
+            weekly = primaryWin;
+          }
           const planType =
             typeof res.data['plan_type'] === 'string' ? res.data['plan_type'] : undefined;
           const balRaw = creditsObj?.['balance'];
@@ -1801,7 +1835,7 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
       }
     }
 
-    // OpenRouter (/api/v1/credits) —— 支持多个 openrouter* 渠道实例
+    // OpenRouter (/api/v1/credits + /api/v1/key) —— 支持多个 openrouter* 渠道实例
     const openrouterTargets = new Map<string, string>();
     const defaultOpenrouterPath = [
       'openrouter.openai-chat',
@@ -1822,38 +1856,166 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
         openrouterTargets.set(entry.id, entry.access_path);
       }
     }
+    const extractOpenRouterGrants = (obj: Record<string, unknown>): number | undefined => {
+      for (const key of [
+        'grants_remaining',
+        'grant_balance',
+        'in_grants',
+        'granted_balance',
+        'granted_credits',
+        'total_grants',
+      ]) {
+        const v = obj[key];
+        if (typeof v === 'number' && Number.isFinite(v)) {
+          return Math.max(0, Math.round(v * 1_000_000) / 1_000_000);
+        }
+      }
+      const grantsVal = obj['grants'];
+      if (typeof grantsVal === 'number' && Number.isFinite(grantsVal)) {
+        return Math.max(0, Math.round(grantsVal * 1_000_000) / 1_000_000);
+      }
+      if (Array.isArray(grantsVal)) {
+        let sum = 0;
+        let found = false;
+        for (const item of grantsVal) {
+          const rec = asRecord(item);
+          if (rec === undefined) continue;
+          const rem =
+            typeof rec['remaining'] === 'number'
+              ? rec['remaining']
+              : typeof rec['amount'] === 'number'
+                ? rec['amount'] - (typeof rec['used'] === 'number' ? rec['used'] : 0)
+                : typeof rec['total'] === 'number'
+                  ? rec['total'] - (typeof rec['used'] === 'number' ? rec['used'] : 0)
+                  : undefined;
+          if (rem !== undefined && Number.isFinite(rem)) {
+            sum += Math.max(0, rem);
+            found = true;
+          }
+        }
+        if (found) return Math.round(sum * 1_000_000) / 1_000_000;
+      }
+      return undefined;
+    };
+
     for (const [providerId, accessPath] of openrouterTargets.entries()) {
       if (targetProvider !== undefined && targetProvider !== providerId) continue;
       try {
-        const res = await fetchJsonWithAuth(
-          accessPath,
-          'https://openrouter.ai',
-          '/api/v1/credits',
-        );
-        const dataObj = asRecord(res.data?.['data']) ?? res.data;
-        if (dataObj !== undefined) {
-          const total = typeof dataObj['total_credits'] === 'number' ? dataObj['total_credits'] : undefined;
-          const used = typeof dataObj['total_usage'] === 'number' ? dataObj['total_usage'] : undefined;
-          if (total !== undefined && used !== undefined) {
-            const remaining = Math.max(0, Math.round((total - used) * 1_000_000) / 1_000_000);
-            routingTelemetry.updateCredits(providerId, {
-              total_credits: total,
-              used_credits: used,
-              remaining_credits: remaining,
-              fetched_at: clock.now(),
-            });
-            routingTelemetry.updateBalance(providerId, {
-              balance: remaining,
-              currency: 'USD',
-              available: true,
-              fetched_at: clock.now(),
-            });
-            routingTelemetry.updateSubscriptionQuota(providerId, {
-              balance_supported: true,
-              fetched_at: clock.now(),
-            });
-          }
-        } else if (res.status === 401 || res.status === 403 || res.status === 404) {
+        const [creditsRes, keyRes] = await Promise.all([
+          fetchJsonWithAuth(accessPath, 'https://openrouter.ai', '/api/v1/credits').catch(() => ({
+            status: 0,
+            data: undefined,
+          })),
+          fetchJsonWithAuth(accessPath, 'https://openrouter.ai', '/api/v1/key').catch(() => ({
+            status: 0,
+            data: undefined,
+          })),
+        ]);
+
+        const creditsObj = asRecord(creditsRes.data?.['data']) ?? creditsRes.data;
+        const keyObj = asRecord(keyRes.data?.['data']) ?? keyRes.data;
+
+        const total =
+          creditsObj !== undefined && typeof creditsObj['total_credits'] === 'number'
+            ? creditsObj['total_credits']
+            : undefined;
+        const used =
+          creditsObj !== undefined && typeof creditsObj['total_usage'] === 'number'
+            ? creditsObj['total_usage']
+            : undefined;
+        const grantsFromCredits =
+          creditsObj !== undefined ? extractOpenRouterGrants(creditsObj) : undefined;
+        const grantsFromKey = keyObj !== undefined ? extractOpenRouterGrants(keyObj) : undefined;
+        const grantedBalance = grantsFromCredits ?? grantsFromKey;
+
+        // /api/v1/key 的 per-key limit / effective_budget（普通 inference key 可直接读）
+        const effBudget = asRecord(keyObj?.['effective_budget']);
+        const keyLimit =
+          typeof keyObj?.['limit'] === 'number'
+            ? keyObj['limit']
+            : typeof effBudget?.['limit_usd'] === 'number'
+              ? effBudget['limit_usd']
+              : undefined;
+        const keyRemaining =
+          typeof keyObj?.['limit_remaining'] === 'number'
+            ? keyObj['limit_remaining']
+            : typeof effBudget?.['remaining_usd'] === 'number'
+              ? effBudget['remaining_usd']
+              : undefined;
+        const keyUsed =
+          typeof keyObj?.['usage'] === 'number'
+            ? keyObj['usage']
+            : typeof effBudget?.['spend_usd'] === 'number'
+              ? effBudget['spend_usd']
+              : undefined;
+
+        if (total !== undefined && used !== undefined) {
+          const purchasedRemaining = Math.max(
+            0,
+            Math.round((total - used) * 1_000_000) / 1_000_000,
+          );
+          const totalBalance =
+            grantedBalance !== undefined && grantedBalance > 0
+              ? Math.round((purchasedRemaining + grantedBalance) * 1_000_000) / 1_000_000
+              : purchasedRemaining;
+          const totalAll =
+            grantedBalance !== undefined && grantedBalance > 0
+              ? Math.round((total + grantedBalance) * 1_000_000) / 1_000_000
+              : total;
+          routingTelemetry.updateCredits(providerId, {
+            total_credits: totalAll,
+            used_credits: used,
+            remaining_credits: totalBalance,
+            fetched_at: clock.now(),
+          });
+          routingTelemetry.updateBalance(providerId, {
+            balance: totalBalance,
+            ...(grantedBalance !== undefined && grantedBalance > 0
+              ? {
+                  granted_balance: grantedBalance,
+                  topped_up_balance: purchasedRemaining,
+                }
+              : {}),
+            currency: 'USD',
+            available: true,
+            fetched_at: clock.now(),
+          });
+          routingTelemetry.updateSubscriptionQuota(providerId, {
+            balance_supported: true,
+            fetched_at: clock.now(),
+          });
+        } else if (keyRemaining !== undefined) {
+          const remaining = Math.max(0, Math.round(keyRemaining * 1_000_000) / 1_000_000);
+          const limitTotal =
+            keyLimit !== undefined
+              ? keyLimit
+              : keyUsed !== undefined
+                ? Math.round((remaining + keyUsed) * 1_000_000) / 1_000_000
+                : remaining;
+          routingTelemetry.updateCredits(providerId, {
+            total_credits: limitTotal,
+            used_credits: keyUsed ?? Math.max(0, limitTotal - remaining),
+            remaining_credits: remaining,
+            fetched_at: clock.now(),
+          });
+          routingTelemetry.updateBalance(providerId, {
+            balance: remaining,
+            ...(grantedBalance !== undefined && grantedBalance > 0
+              ? { granted_balance: grantedBalance }
+              : {}),
+            currency: 'USD',
+            available: true,
+            fetched_at: clock.now(),
+          });
+          routingTelemetry.updateSubscriptionQuota(providerId, {
+            balance_supported: true,
+            fetched_at: clock.now(),
+          });
+        } else if (
+          creditsRes.status === 401 ||
+          creditsRes.status === 403 ||
+          creditsRes.status === 404
+        ) {
           routingTelemetry.updateSubscriptionQuota(providerId, {
             balance_supported: false,
             fetched_at: clock.now(),
@@ -2093,6 +2255,37 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
       headersProvider: deepseekHeadersProvider,
     }),
   };
+
+  // ---- 内置数据面插件（prompt-cache / compat / tool-calling-fix / json-enforcer / pii / loop-budget / web-tools）----
+  // test 模式默认不自动装配，保持存量 fast-path / pipeline 单测行为不变；生产与显式开启时装配。
+  const enableBuiltins = options.enableBuiltinDataPlanePlugins ?? mode !== 'test';
+  if (enableBuiltins) {
+    const builtinEntries = createBuiltinDataPlanePlugins({
+      deepseekSearch: async (query, count) => {
+        const outcome = await deepseekToolClients.search.search({ query, count });
+        return outcome.results.map((r, i) => ({
+          type: 'search_result' as const,
+          source: 'deepseek',
+          title: r.title,
+          url: r.url,
+          snippet: r.summary || r.snippet,
+          ...(r.content ? { content: r.content } : {}),
+          ...(r.date ? { published_at: r.date } : {}),
+          citation_index: i + 1,
+          score: r.rerank_score,
+        }));
+      },
+      deepseekFetch: async (url) => {
+        const outcome = await deepseekToolClients.fetch.fetch({ url });
+        return { title: outcome.title, content: outcome.content };
+      },
+    });
+    for (const entry of builtinEntries) {
+      pluginHost.register(entry.plugin, entry.defaultConfig ?? {}, {
+        enabled: entry.defaultEnabled,
+      });
+    }
+  }
   const deepseekHandlers = createDeepSeekToolHandlers(deepseekToolClients);
   const mimoHandlers = createMiMoToolHandlers({
     asr: new MiMoAsrClient({ transport, headersProvider: mimoHeadersProvider }),
@@ -2495,6 +2688,42 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
     await pluginHost.dispose();
   };
 
+  const subscriptionQuotaEndpoints = createSubscriptionQuotaEndpoint({
+    telemetry: routingTelemetry,
+    refreshTelemetry: telemetryRefresher,
+    clock,
+    knownProviders: () => [
+      ...new Set([
+        ...providerRuntime.entries().map((e) => e.id),
+        'openai-codex',
+        'opencode-go',
+        'xai',
+        'openrouter',
+        'deepseek',
+      ]),
+    ],
+    resolveProviderForModel: async (model) => {
+      try {
+        const resolved = router.resolve(
+          {
+            model,
+            modality: 'chat',
+            stream: false,
+          },
+          systemProbeCtx(clock),
+        );
+        if (resolved.ok) return resolved.route.provider;
+      } catch {
+        // 路由解析失败时继续查模型目录
+      }
+      const rec = await modelCatalog.get(model);
+      if (rec !== undefined && rec.provider !== '') {
+        return rec.provider;
+      }
+      return undefined;
+    },
+  });
+
   return {
     container,
     config,
@@ -2528,6 +2757,7 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
      * 不支持**的标记（DeepSeek ASR 没有翻译目标参数）。
      */
     audioEndpoints,
+    subscriptionQuotaEndpoints,
     ...(virtualKeyStore === undefined ? {} : { virtualKeys: virtualKeyStore }),
     dataPlaneAuth,
     ...(settingsService === undefined ? {} : { settings: settingsService }),

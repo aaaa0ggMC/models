@@ -889,6 +889,11 @@ export function createAdminRouter(deps: AdminRouterDeps): AdminRouteHandler {
         sendJson(res, 200, out);
         return true;
       }
+      if (route === 'virtual-keys/purge-debug' && method === 'POST') {
+        const result = await service.purgeDebugVirtualKeys(actor);
+        sendJson(res, 200, { ok: true, ...result });
+        return true;
+      }
       const vkMatch = /^virtual-keys\/([^/]+)$/.exec(route);
       if (vkMatch !== null && method === 'PATCH') {
         const body = await readJson<VirtualKeyUpdateRequest>(req, res);

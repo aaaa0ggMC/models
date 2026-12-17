@@ -517,7 +517,7 @@ describe('G · 错误映射', () => {
     expect(sink.startStatus).toBe(402);
     const body = jsonBody(sink.text());
     const error = body['error'] as Record<string, unknown>;
-    expect(error['message']).toBe('Insufficient Balance');
+    expect(error['message']).toBe('[上游 HTTP 402] Insufficient Balance');
     expect(error['type']).toBe('insufficient_quota');
   });
 

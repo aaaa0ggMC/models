@@ -153,6 +153,8 @@ export interface PipelineInput {
   /** 端点路径（Gemini 的 model-in-path 场景用）。 */
   path: string;
   query: Record<string, string>;
+  /** 客户端来源 IP（用于虚拟 key 的 allowed_ips 白名单校验）。 */
+  client_ip?: string;
   /**
    * 未经脱敏的鉴权原语（66 §2.2 的三种呈现形态）。
    *

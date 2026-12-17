@@ -66,8 +66,8 @@ export class RedactingPluginHost implements PluginHost {
     private readonly recorder?: ToolCallRecorder,
   ) {}
 
-  register(plugin: Plugin, config?: unknown): void {
-    this.inner.register(plugin, config);
+  register(plugin: Plugin, config?: unknown, opts?: { enabled?: boolean }): void {
+    this.inner.register(plugin, config, opts);
   }
 
   unregister(name: string): void {
@@ -82,24 +82,24 @@ export class RedactingPluginHost implements PluginHost {
     return this.inner.isEnabled(name);
   }
 
-  requestSide(): Plugin[] {
-    return this.inner.requestSide();
+  requestSide(ctx?: RequestContext): Plugin[] {
+    return this.inner.requestSide(ctx);
   }
 
-  responseSide(): Plugin[] {
-    return this.inner.responseSide();
+  responseSide(ctx?: RequestContext): Plugin[] {
+    return this.inner.responseSide(ctx);
   }
 
-  streamSide(): Plugin[] {
-    return this.inner.streamSide();
+  streamSide(ctx?: RequestContext): Plugin[] {
+    return this.inner.streamSide(ctx);
   }
 
-  errorSide(): Plugin[] {
-    return this.inner.errorSide();
+  errorSide(ctx?: RequestContext): Plugin[] {
+    return this.inner.errorSide(ctx);
   }
 
-  toolSide(): Plugin[] {
-    return this.inner.toolSide();
+  toolSide(ctx?: RequestContext): Plugin[] {
+    return this.inner.toolSide(ctx);
   }
 
   hasFullCanonicalRequestSide(): boolean {

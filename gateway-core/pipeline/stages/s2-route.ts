@@ -14,6 +14,7 @@ import type { PipelineDeps, PipelineState, Stage } from '../types.js';
 import { isFastPathEligible } from '../fast-path.js';
 import { createCanonicalError } from '../../../ir/index.js';
 import { applyRouteParamOverrides } from '../../routing-engine.js';
+import { hasRequestMutationFor } from '../provider-profile.js';
 
 export class S2Route implements Stage {
   readonly id = 'S2';
@@ -58,30 +59,40 @@ export class S2Route implements Stage {
 
     // ---- provider 白名单（66 §2.1 的 `providers` 限制）----
     //
-    // 为什么在 S2 而不是 S0：provider 只有路由之后才知道（S0 时机拿不到）。
-    // 模型白名单已经在 S0 判过了（20 §S0 第 2 条：不进 S1），provider 白名单
-    // 只能在这里补——代价是这类请求多付一次浅解析，而它们本来就会被拒。
+    // 必须过滤整张 `attempt_plan`（包括路由图的所有备选与 fallback 节点），
+    // 不能只检查主节点 `result.route.provider`——否则主节点失败回退到未授权渠道
+    // 时会绕过 Virtual Key 的 provider 限制。
     const allowedProviders = ctx.auth.allowed_providers;
-    if (
-      allowedProviders !== undefined &&
-      allowedProviders.length > 0 &&
-      !allowedProviders.includes(result.route.provider)
-    ) {
-      throw createCanonicalError(
-        'auth_failed',
-        `该 key 不允许使用 provider ${result.route.provider}`,
-        ctx.request_id,
-        { http_status: 403 },
-      );
+    let effectiveRoute = result.route;
+    if (allowedProviders !== undefined && allowedProviders.length > 0) {
+      const allowedSet = new Set(allowedProviders);
+      const filteredPlan = result.route.attempt_plan.filter((a) => allowedSet.has(a.provider));
+      if (filteredPlan.length === 0) {
+        throw createCanonicalError(
+          'auth_failed',
+          `该 key 不允许使用 provider ${result.route.provider}`,
+          ctx.request_id,
+          { http_status: 403 },
+        );
+      }
+      const primary = filteredPlan[0]!;
+      effectiveRoute = {
+        ...result.route,
+        provider: primary.provider,
+        access_path: primary.access_path,
+        provider_format: primary.provider_format,
+        model: primary.model,
+        attempt_plan: filteredPlan,
+      };
     }
 
-    ctx.route = result.route;
-    ctx.provider_format = result.route.provider_format;
+    ctx.route = effectiveRoute;
+    ctx.provider_format = effectiveRoute.provider_format;
     ctx.state['route_capability'] = result.capability;
     state.route_ready = true;
 
-    const primaryOverrides = result.route.attempt_plan[0]?.overrides;
-    if (result.route.route_graph_id !== undefined || primaryOverrides !== undefined) {
+    const primaryOverrides = effectiveRoute.attempt_plan[0]?.overrides;
+    if (effectiveRoute.route_graph_id !== undefined || primaryOverrides !== undefined) {
       if (state.canonical === undefined) {
         state.canonical = state.lazy.full();
         state.materialized = true;
@@ -95,8 +106,8 @@ export class S2Route implements Stage {
 
     // fast path 判定：§4.1 四条件 + D-fastpath-2 插件准入
     const rawBodyAvailable = state.lazy.raw.byteLength > 0;
-    let eligible = isFastPathEligible(ctx, result.route, deps.fastPathAdmission, rawBodyAvailable);
-    if (eligible && (result.route.route_graph_id !== undefined || primaryOverrides !== undefined)) {
+    let eligible = isFastPathEligible(ctx, effectiveRoute, deps.fastPathAdmission, rawBodyAvailable);
+    if (eligible && (effectiveRoute.route_graph_id !== undefined || primaryOverrides !== undefined)) {
       eligible = false;
       ctx.state['fast_path_disabled_reason'] = 'route_graph';
     }
@@ -118,17 +129,22 @@ export class S2Route implements Stage {
     //
     // 注意这**不改 fast-path.ts 的任何逻辑**，只是在消费判定结果的地方加一条
     // 前置条件（同 D-fastpath-2 的插件准入在 S2 被消费的立场）。
-    if (eligible && shallow.model !== result.route.model) {
+    if (eligible && shallow.model !== effectiveRoute.model) {
       eligible = false;
       ctx.state['fast_path_disabled_reason'] = 'alias_rewrote_model';
+    }
+
+    if (eligible && hasRequestMutationFor(deps.providerProfiles, effectiveRoute.access_path)) {
+      eligible = false;
+      ctx.state['fast_path_disabled_reason'] = 'provider_profile_mutation';
     }
 
     ctx.fast_path = eligible;
     if (!eligible) {
       const reason =
         deps.fastPathAdmission.reason() ??
-        (ctx.client_format !== result.route.provider_format
-          ? `客户端格式 ${ctx.client_format} ≠ 上游格式 ${result.route.provider_format}`
+        (ctx.client_format !== effectiveRoute.provider_format
+          ? `客户端格式 ${ctx.client_format} ≠ 上游格式 ${effectiveRoute.provider_format}`
           : '路由未标记 fast_path_eligible');
       ctx.state['fast_path_disabled_reason'] = reason;
     }

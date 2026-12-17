@@ -60,7 +60,7 @@ export class S9OnResponse implements Stage {
     // 插件链执行前的快照：用来判断"插件是否真的改写了响应"。
     // 只在**有**响应侧插件时才付这份克隆代价——没有插件时 runOnResponse 原样返回，
     // 克隆纯属浪费（这是每个非流式请求都要走的路径）。
-    const responsePlugins = deps.pluginHost.responseSide();
+    const responsePlugins = deps.pluginHost.responseSide(ctx);
     const hasResponsePlugins = responsePlugins.length > 0;
     const before = hasResponsePlugins && res !== undefined ? structuredClone(res) : undefined;
 

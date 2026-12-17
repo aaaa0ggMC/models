@@ -886,6 +886,105 @@ describe('openai.responses 流式', () => {
     expect(reEncoded).toContain('event: response.brand_new_event');
     expect(reEncoded).toContain('"foo":"bar"');
   });
+
+  it('F8. Grok / OpenAI Responses reasoning_summary_text 流式与非流式思考不丢失', async () => {
+    const grokSse = [
+      'event: response.created',
+      'data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_grok_1","object":"response","created_at":1763000400,"status":"in_progress","model":"grok-4.6","output":[],"usage":null}}',
+      '',
+      'event: response.output_item.added',
+      'data: {"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"id":"rs_1","type":"reasoning","summary":[],"status":"in_progress"}}',
+      '',
+      'event: response.reasoning_summary_part.added',
+      'data: {"type":"response.reasoning_summary_part.added","sequence_number":2,"item_id":"rs_1","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":""}}',
+      '',
+      'event: response.reasoning_summary_text.delta',
+      'data: {"type":"response.reasoning_summary_text.delta","sequence_number":3,"item_id":"rs_1","output_index":0,"summary_index":0,"delta":"Step 1: "}',
+      '',
+      'event: response.reasoning_summary_text.delta',
+      'data: {"type":"response.reasoning_summary_text.delta","sequence_number":4,"item_id":"rs_1","output_index":0,"summary_index":0,"delta":"analyze."}',
+      '',
+      'event: response.reasoning_summary_text.done',
+      'data: {"type":"response.reasoning_summary_text.done","sequence_number":5,"item_id":"rs_1","output_index":0,"summary_index":0,"text":"Step 1: analyze."}',
+      '',
+      'event: response.reasoning_summary_part.done',
+      'data: {"type":"response.reasoning_summary_part.done","sequence_number":6,"item_id":"rs_1","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":"Step 1: analyze."}}',
+      '',
+      'event: response.output_item.done',
+      'data: {"type":"response.output_item.done","sequence_number":7,"output_index":0,"item":{"id":"rs_1","type":"reasoning","summary":[{"type":"summary_text","text":"Step 1: analyze."}],"status":"completed","encrypted_content":"enc_abc"}}',
+      '',
+      'event: response.output_item.added',
+      'data: {"type":"response.output_item.added","sequence_number":8,"output_index":1,"item":{"id":"msg_1","type":"message","role":"assistant","content":[],"status":"in_progress"}}',
+      '',
+      'event: response.output_text.delta',
+      'data: {"type":"response.output_text.delta","sequence_number":9,"item_id":"msg_1","output_index":1,"content_index":0,"delta":"Done!"}',
+      '',
+      'event: response.output_text.done',
+      'data: {"type":"response.output_text.done","sequence_number":10,"item_id":"msg_1","output_index":1,"content_index":0,"text":"Done!"}',
+      '',
+      'event: response.completed',
+      'data: {"type":"response.completed","sequence_number":11,"response":{"id":"resp_grok_1","object":"response","created_at":1763000400,"status":"completed","model":"grok-4.6","output":[],"usage":{"input_tokens":10,"output_tokens":20,"output_tokens_details":{"reasoning_tokens":12},"total_tokens":30}}}',
+      '',
+    ].join('\n');
+
+    const frames = await collect(codec.decodeStream(parseSse(grokSse), ctx));
+    const thinkingDeltas = frames
+      .filter((f) => f.event === 'delta')
+      .map((f) => (f.data as { thinking?: string }).thinking)
+      .filter((t): t is string => t !== undefined);
+    expect(thinkingDeltas.join('')).toBe('Step 1: analyze.');
+
+    // 非流式 response 中 reasoning.summary 也应提取为 ThinkingPart
+    const nonStream = codec.decodeResponse(
+      {
+        id: 'resp_grok_2',
+        object: 'response',
+        created_at: 1763000400,
+        status: 'completed',
+        model: 'grok-4.6',
+        output: [
+          {
+            id: 'rs_2',
+            type: 'reasoning',
+            summary: [{ type: 'summary_text', text: 'Grok summary thinking' }],
+            encrypted_content: 'enc_xyz',
+          },
+          {
+            id: 'msg_2',
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'output_text', text: 'Final answer' }],
+          },
+        ],
+        usage: { input_tokens: 5, output_tokens: 15, total_tokens: 20 },
+      },
+      ctx,
+    );
+    const parts = (nonStream.payload as { message: { parts: unknown[] } }).message.parts;
+    expect(parts[0]).toMatchObject({ type: 'thinking', thinking: 'Grok summary thinking' });
+    expect(parts[1]).toMatchObject({ type: 'text', text: 'Final answer' });
+
+    // 跨格式发往 Responses 上游且开启 thinking 时，自动附带 reasoning.summary = 'auto'
+    const encoded = codec.encode(
+      {
+        ir_version: 'ag-ir/1',
+        kind: 'chat',
+        model: 'grok-4.6',
+        resolved_model: 'grok-4.6',
+        source_format: 'openai.chat',
+        raw: {},
+        payload: {
+          messages: [{ role: 'user', parts: [{ type: 'text', text: 'hi' }] }],
+          params: { thinking: { enabled: true, effort: 'high' } },
+        },
+      },
+      ctx,
+    );
+    expect((encoded.body as Record<string, unknown>)['reasoning']).toEqual({
+      effort: 'high',
+      summary: 'auto',
+    });
+  });
 });
 
 // ---------------------------------------------------------------------------

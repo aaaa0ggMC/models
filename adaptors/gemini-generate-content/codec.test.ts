@@ -242,6 +242,11 @@ describe('GeminiGenerateContentCodec · 请求双向转换与往返', () => {
     expect(modelTurn?.parts[1]?.['thoughtSignature']).toBe('sig-fc-1');
     const genCfg = body['generationConfig'] as Record<string, unknown>;
     expect(genCfg['thinkingConfig']).toEqual({ thinkingBudget: 4096, includeThoughts: true });
+    // Built-in 工具与 Function calling 共存时自动启用 includeServerSideToolInvocations
+    expect(body['toolConfig']).toMatchObject({
+      functionCallingConfig: { mode: 'ANY', allowedFunctionNames: ['get_weather'] },
+      includeServerSideToolInvocations: true,
+    });
   });
 
   it('Gemini 3+ effort 映射到 thinkingLevel 且绝不与 thinkingBudget 混传', () => {
@@ -833,5 +838,174 @@ describe('跨格式互转 & 全链路 Pipeline（OpenAI ↔ Gemini、Gemini ↔ 
     const modelTurn = body.contents.find((c) => c.role === 'model');
     expect(modelTurn?.parts[0]?.['thoughtSignature']).toBe('sig_real_abc123');
     expect(modelTurn?.parts[1]?.['thoughtSignature']).toBe('skip_thought_signature_validator');
+  });
+
+  it('工具 schema 严格规整：嵌套自由对象降级为 JSON string、非 string enum 归一、boolean/prefixItems/root anyOf/循环 $ref 均合法', () => {
+    const codec = new GeminiGenerateContentCodec({ clock: fixedClock(1_700_000_000_000) });
+    const ctx = makeCtx();
+    const encoded = codec.encode(
+      {
+        ir_version: 'ag-ir/1',
+        kind: 'chat',
+        model: 'gemini-2.5-pro',
+        resolved_model: 'gemini-2.5-pro',
+        source_format: 'openai.chat',
+        raw: {},
+        payload: {
+          messages: [{ role: 'user', parts: [{ type: 'text', text: 'run tools' }] }],
+          tools: [
+            {
+              type: 'function',
+              name: 'complex_tool',
+              parameters: {
+                type: 'object',
+                $defs: {
+                  Node: {
+                    type: 'object',
+                    properties: {
+                      next: { $ref: '#/$defs/Node' },
+                    },
+                  },
+                },
+                properties: {
+                  freeObj: { type: 'object', description: 'Arbitrary payload' },
+                  emptyPropsObj: { type: 'object', properties: {} },
+                  untyped: {},
+                  boolTrue: true as unknown as Record<string, unknown>,
+                  boolFalse: false as unknown as Record<string, unknown>,
+                  intEnum: { type: 'integer', enum: [1, 2, 3], format: 'int32' },
+                  badFormat: { type: 'string', format: 'int64' },
+                  tuple: { type: 'array', prefixItems: [{ type: 'number' }] },
+                  recursive: { $ref: '#/$defs/Node' },
+                },
+                required: ['freeObj', 'boolFalse', 'nonexistent'],
+              },
+            },
+            {
+              type: 'function',
+              name: 'root_union_tool',
+              parameters: {
+                oneOf: [
+                  { type: 'object', properties: { a: { type: 'string' } } },
+                  { type: 'object', properties: { b: { type: 'integer' } } },
+                ],
+              },
+            },
+          ],
+        },
+      },
+      ctx,
+    );
+
+    const tools = (encoded.body as Record<string, unknown>)['tools'] as Array<{
+      functionDeclarations?: Array<{ name: string; parameters?: Record<string, unknown> }>;
+    }>;
+    const complexParams = tools[0]?.functionDeclarations?.[0]?.parameters;
+    const props = complexParams?.['properties'] as Record<string, Record<string, unknown>>;
+
+    // 嵌套自由/空对象降级为 string + JSON 提示，避免 Gemini 报 properties should be non-empty
+    expect(props['freeObj']?.['type']).toBe('string');
+    expect(String(props['freeObj']?.['description'])).toContain('JSON');
+    expect(props['emptyPropsObj']?.['type']).toBe('string');
+    // 未声明类型的 {} 兜底 string 而非空 object
+    expect(props['untyped']?.['type']).toBe('string');
+    // boolean schema：true → string，false → 跳过
+    expect(props['boolTrue']?.['type']).toBe('string');
+    expect(props['boolFalse']).toBeUndefined();
+    // 非 string enum 强制转 string 且剔除不兼容 format
+    expect(props['intEnum']).toEqual({ type: 'string', enum: ['1', '2', '3'] });
+    expect(props['badFormat']).toEqual({ type: 'string' });
+    // prefixItems 元组数组补 items
+    expect(props['tuple']).toEqual({ type: 'array', items: { type: 'number' } });
+    // 循环 $ref 落 string 而非空 object
+    const recProps = props['recursive']?.['properties'] as Record<string, Record<string, unknown>>;
+    expect(recProps['next']?.['type']).toBe('string');
+    // required 剔除不存在或被跳过的键
+    expect(complexParams?.['required']).toEqual(['freeObj']);
+
+    // 根 oneOf/anyOf 扁平化为 object
+    const unionParams = tools[0]?.functionDeclarations?.[1]?.parameters;
+    expect(unionParams?.['type']).toBe('object');
+    expect(unionParams?.['anyOf']).toBeUndefined();
+    expect(Object.keys((unionParams?.['properties'] as Record<string, unknown>) ?? {})).toEqual(['a', 'b']);
+  });
+
+  it('错误信封按 Google RPC 错误体编码，且流式 error 帧透出完整 details/fieldViolations', async () => {
+    const codec = new GeminiGenerateContentCodec({ clock: fixedClock(1_700_000_000_000) });
+    const ctx = makeCtx();
+
+    // 1. encodeResponse 处理 finish_reason === 'error'
+    const encodedErr = codec.encodeResponse(
+      {
+        ir_version: 'ag-ir/1',
+        kind: 'chat',
+        request_id: 'req_err_1',
+        usage: { units: {}, source: 'provider' },
+        finish_reason: 'error',
+        payload: {
+          message: {
+            role: 'assistant',
+            parts: [{ type: 'refusal', reason: 'Invalid schema at tools[0]' }],
+          },
+        },
+        warnings: [],
+        raw: {
+          nodes: {
+            error: {
+              code: 'invalid_request',
+              message: 'Invalid schema at tools[0]',
+              http_status: 400,
+              retryable: false,
+              request_id: 'req_err_1',
+              provider_code: 'INVALID_ARGUMENT',
+            },
+          },
+        },
+      },
+      ctx,
+    );
+    expect(encodedErr).toEqual({
+      error: {
+        code: 400,
+        message: 'Invalid schema at tools[0]',
+        status: 'INVALID_ARGUMENT',
+      },
+    });
+
+    // 2. decodeStream 识别 SSE 内的 Gemini error 对象（含 details.fieldViolations）
+    async function* errStream(): AsyncIterable<string> {
+      yield `data: ${JSON.stringify([
+        {
+          error: {
+            code: 400,
+            message: 'Request contains an invalid argument.',
+            status: 'INVALID_ARGUMENT',
+            details: [
+              {
+                '@type': 'type.googleapis.com/google.rpc.BadRequest',
+                fieldViolations: [
+                  {
+                    field: 'tools[0].function_declarations[0].parameters',
+                    description: 'properties should be non-empty for OBJECT type',
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      ])}\n\n`;
+    }
+
+    const frames = [];
+    for await (const f of codec.decodeStream(errStream(), ctx)) {
+      frames.push(f);
+    }
+    expect(frames).toHaveLength(1);
+    expect(frames[0]?.event).toBe('error');
+    const errObj = (frames[0]?.data as { error?: { message: string; provider_code?: string; http_status: number } }).error;
+    expect(errObj?.http_status).toBe(400);
+    expect(errObj?.provider_code).toBe('INVALID_ARGUMENT');
+    expect(errObj?.message).toContain('Request contains an invalid argument.');
+    expect(errObj?.message).toContain('properties should be non-empty for OBJECT type');
   });
 });

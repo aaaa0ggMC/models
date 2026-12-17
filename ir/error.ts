@@ -69,6 +69,31 @@ export interface CanonicalError {
   raw?: unknown;
   /** 仅当上游因上下文超限而 400 时打上，让客户端能触发压缩重试。 */
   capability_rejected?: CapabilityRejection;
+  /**
+   * 错误来源：`upstream` = 错误由上游 provider 返回或调用上游时产生（含超时 / 连接失败）；
+   * 缺省 = 网关自身产生。客户端据此区分「本地问题」与「上游问题」。
+   */
+  origin?: ErrorOrigin;
+  /** 上游返回的 HTTP 状态码（仅 `origin === 'upstream'` 且上游确实有响应时）。 */
+  upstream_status?: number;
+}
+
+export type ErrorOrigin = 'gateway' | 'upstream';
+
+/** 错误来源响应头：`x-ag-error-origin: gateway | upstream`。 */
+export const ERROR_ORIGIN_HEADER = 'x-ag-error-origin';
+/** 上游原始状态码响应头（仅上游有响应时）。 */
+export const UPSTREAM_STATUS_HEADER = 'x-ag-upstream-status';
+
+/** 把错误来源渲染成响应头（缺省 origin 视为 gateway）。 */
+export function errorOriginHeaders(err: CanonicalError): Record<string, string> {
+  const headers: Record<string, string> = {
+    [ERROR_ORIGIN_HEADER]: err.origin ?? 'gateway',
+  };
+  if (err.origin === 'upstream' && err.upstream_status !== undefined) {
+    headers[UPSTREAM_STATUS_HEADER] = String(err.upstream_status);
+  }
+  return headers;
 }
 
 /** 构造一个带默认值的 CanonicalError，避免各处重复写字面量。 */

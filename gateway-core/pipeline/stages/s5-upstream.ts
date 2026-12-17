@@ -44,6 +44,11 @@ import { createCanonicalError, CTX_STATE_KEYS } from '../../../ir/index.js';
 import { RedirectNotFollowedError } from '../../transport.js';
 import { backoffDelayMs, canonicalCodeFromStatus, maybeMarkPromptTooLong } from '../retry.js';
 import { applyRouteParamOverrides } from '../../routing-engine.js';
+import {
+  endpointPathFor,
+  mutateEncodedBodyFor,
+  requiresUpstreamStreamFor,
+} from '../provider-profile.js';
 
 export class S5Upstream implements Stage {
   readonly id = 'S5';
@@ -91,6 +96,18 @@ export class S5Upstream implements Stage {
           state.materialized = true;
           state.providerAdaptor = nextAdaptor;
           currentEncoded = nextAdaptor.encode(withOverrides, ctx);
+          mutateEncodedBodyFor(deps.providerProfiles, attempt.access_path, currentEncoded.body);
+          const hintPath = deps.credentialResolver.accessPath(attempt.access_path)?.transport_hints
+            ?.endpoint_path;
+          const profilePath = endpointPathFor(deps.providerProfiles, attempt.access_path);
+          if (hintPath !== undefined) {
+            const cleanModel = attempt.model.replace(/^models\//, '');
+            currentEncoded.path = hintPath.includes('{model}')
+              ? hintPath.replace(/\{model\}/g, encodeURIComponent(cleanModel))
+              : hintPath;
+          } else if (profilePath !== undefined) {
+            currentEncoded.path = profilePath;
+          }
           state.encoded = currentEncoded;
           state.conversion_chain = [ctx.client_format, ctx.provider_format];
         }
@@ -111,6 +128,7 @@ export class S5Upstream implements Stage {
         /** 这把凭据的失败是不是"凭据形状"的——是才换下一把（判据见文件头）。 */
         let rotate = false;
         let retries = 0;
+        let oauthRefreshed = false;
         for (;;) {
           const remaining = ctx.remainingBudgetMs(deps.clock.now());
           if (remaining <= 0) {
@@ -151,7 +169,9 @@ export class S5Upstream implements Stage {
               ...(currentEncoded.raw_bytes !== undefined
                 ? { body: currentEncoded.raw_bytes }
                 : { body: Buffer.from(JSON.stringify(currentEncoded.body ?? {})) }),
-              stream: state.shallow?.stream === true,
+              stream:
+                state.shallow?.stream === true ||
+                requiresUpstreamStreamFor(deps.providerProfiles, attempt.access_path),
               signal: upstreamSignal,
             });
 
@@ -177,6 +197,24 @@ export class S5Upstream implements Stage {
               deps.providerHealth?.recordSuccess(attempt.provider);
               deps.metrics.increment('pipeline.stage', 1, { stage: this.id, result: 'ok' });
               return;
+            }
+
+            // OAuth access_token 被服务端提前吊销（如套餐升级 Plus→Pro 触发 401 token_expired）：
+            // 先尝试用 refresh_token 强制刷新一次并立即重试，避免误判凭据失效或禁用渠道。
+            if (res.status === 401 && !oauthRefreshed) {
+              const refreshed = await deps.credentialResolver.forceRefreshOAuth?.(
+                attempt.access_path,
+                credential_id,
+              );
+              if (refreshed) {
+                oauthRefreshed = true;
+                deps.logger.info('S5 OAuth 401 refreshed, retrying once', {
+                  request_id: ctx.request_id,
+                  access_path: attempt.access_path,
+                  credential_id,
+                });
+                continue;
+              }
             }
 
             // 非 2xx：读错误体，映射成 canonical 错误
@@ -262,6 +300,8 @@ export class S5Upstream implements Stage {
               throw createCanonicalError('upstream_error', err.message, ctx.request_id, {
                 http_status: 502,
                 retryable: false,
+                origin: 'upstream',
+                upstream_status: err.status,
                 provider_code: `redirect_${err.status}`,
               });
             }
@@ -273,7 +313,7 @@ export class S5Upstream implements Stage {
               'provider_unavailable',
               `上游 ${attempt.access_path} 调用失败: ${message}`,
               ctx.request_id,
-              { retryable: true },
+              { retryable: true, origin: 'upstream' },
             );
             deps.metrics.increment('pipeline.upstream.error', 1, {
               access_path: attempt.access_path,
@@ -325,11 +365,10 @@ export class S5Upstream implements Stage {
   private mapUpstreamError(status: number, body: string, requestId: string): CanonicalError {
     let providerCode: string | undefined;
     let message = `上游返回 ${status}`;
-    try {
-      const cleaned = body.trim().replace(/^data:\s*/i, '');
-      const rawParsed: unknown = JSON.parse(cleaned);
+    const parsedJson = parseUpstreamErrorJson(body);
+    if (parsedJson !== undefined) {
       // Gemini streamGenerateContent 出错时可能返回数组形态 `[{ "error": { ... } }]`
-      const firstItem = Array.isArray(rawParsed) ? rawParsed[0] : rawParsed;
+      const firstItem = Array.isArray(parsedJson) ? parsedJson[0] : parsedJson;
       const parsed = (
         typeof firstItem === 'object' && firstItem !== null ? firstItem : {}
       ) as Record<string, unknown>;
@@ -338,19 +377,93 @@ export class S5Upstream implements Stage {
       ) as Record<string, unknown>;
       if (typeof err['code'] === 'string') providerCode = err['code'];
       else if (typeof err['status'] === 'string') providerCode = err['status'];
-      if (typeof err['message'] === 'string' && err['message'] !== '') message = err['message'];
-      else if (typeof err['type'] === 'string') message = `${String(err['type'])}: ${message}`;
-    } catch {
-      // 错误体不是 JSON：用状态码兜底
+      if (typeof err['message'] === 'string' && err['message'] !== '') {
+        message = err['message'];
+      } else if (typeof err['type'] === 'string') {
+        message = `${String(err['type'])}: ${message}`;
+      }
+      // Google RPC / Gemini 错误常把具体字段原因放在 error.details[].fieldViolations 中，
+      // 顶层 message 往往只有泛化的 "Request contains an invalid argument."；拼入摘要便于定位。
+      const detailSummary = summarizeRpcDetails(err['details']);
+      if (detailSummary !== '' && !message.includes(detailSummary)) {
+        message = `${message} (${detailSummary})`;
+      }
+    } else {
+      const snippet = extractPlainErrorSnippet(body);
+      if (snippet !== '') {
+        message = `上游返回 ${status}: ${snippet}`;
+      }
     }
+    // 来源标注直接写进文本：只显示 message 的客户端 / 日志也能一眼分清是上游错误
+    message = `[上游 HTTP ${status}] ${message}`;
     return createCanonicalError(canonicalCodeFromStatus(status, providerCode), message, requestId, {
       http_status: status >= 400 ? status : 502,
       retryable: status === 429 || status >= 500,
       ...(providerCode === undefined ? {} : { provider_code: providerCode }),
+      origin: 'upstream',
+      upstream_status: status,
       // 上游错误体只进内部日志，**默认不回给客户端**（20 §7.2）
       raw: body === '' ? undefined : body,
     });
   }
+}
+
+function parseUpstreamErrorJson(body: string): unknown {
+  const trimmed = body.trim();
+  if (trimmed === '') return undefined;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    // 兼容 SSE 包装的错误体（如 `event: error\ndata: {...}` 或 `data: [...]`）
+    const dataLines = trimmed
+      .split(/\r?\n/)
+      .filter((line) => /^data:/i.test(line))
+      .map((line) => line.replace(/^data:\s*/i, ''));
+    if (dataLines.length > 0) {
+      const joined = dataLines.join('\n').trim();
+      if (joined !== '' && joined !== '[DONE]') {
+        try {
+          return JSON.parse(joined);
+        } catch {
+          return undefined;
+        }
+      }
+    }
+    return undefined;
+  }
+}
+
+function summarizeRpcDetails(details: unknown): string {
+  if (!Array.isArray(details)) return '';
+  const parts: string[] = [];
+  for (const item of details) {
+    if (typeof item !== 'object' || item === null) continue;
+    const rec = item as Record<string, unknown>;
+    if (Array.isArray(rec['fieldViolations'])) {
+      for (const fv of rec['fieldViolations']) {
+        if (typeof fv !== 'object' || fv === null) continue;
+        const fvRec = fv as Record<string, unknown>;
+        const field = typeof fvRec['field'] === 'string' ? fvRec['field'] : '';
+        const desc = typeof fvRec['description'] === 'string' ? fvRec['description'] : '';
+        if (field !== '' && desc !== '') parts.push(`${field}: ${desc}`);
+        else if (desc !== '') parts.push(desc);
+        else if (field !== '') parts.push(field);
+      }
+    } else if (typeof rec['reason'] === 'string' && rec['reason'] !== '') {
+      const domain = typeof rec['domain'] === 'string' && rec['domain'] !== '' ? `@${rec['domain']}` : '';
+      parts.push(`${rec['reason']}${domain}`);
+    }
+  }
+  return parts.join('; ');
+}
+
+function extractPlainErrorSnippet(body: string): string {
+  const cleaned = body
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned === '') return '';
+  return cleaned.length > 500 ? `${cleaned.slice(0, 500)}…` : cleaned;
 }
 
 function isCanonicalError(err: unknown): err is CanonicalError {

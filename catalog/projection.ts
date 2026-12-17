@@ -48,6 +48,7 @@ const ALWAYS_KEYS: ReadonlyArray<keyof CanonicalModelRecord> = [
  */
 export const COMPACT_FIELDS: ReadonlyArray<keyof CanonicalModelRecord> = [
   ...ALWAYS_KEYS,
+  'target_providers',
   'name',
   'family',
   'context_window',

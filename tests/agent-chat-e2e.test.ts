@@ -679,9 +679,12 @@ describe('内置对话：三个呈现字段（96 §3.5）', () => {
     expect('usage' in view).toBe(false);
   });
 
-  it('duration_ms 由调用方量好传入；不传就没有这个键', () => {
+  it('duration_ms 与 ttft_ms 由调用方量好传入；不传就没有这个键', () => {
     expect('duration_ms' in foldChat(chat('x'), [])).toBe(false);
-    expect(foldChat(chat('x'), [], { duration_ms: 2_500 }).duration_ms).toBe(2_500);
+    expect('ttft_ms' in foldChat(chat('x'), [])).toBe(false);
+    const view = foldChat(chat('x'), [], { duration_ms: 2_500, ttft_ms: 600 });
+    expect(view.duration_ms).toBe(2_500);
+    expect(view.ttft_ms).toBe(600);
   });
 
   it('出错回合不带 reasoning / usage（错误优先）', () => {
@@ -698,7 +701,8 @@ describe('内置对话：三个呈现字段（96 §3.5）', () => {
     const h = await build(
       [{ body: chatWithReasoning('第一段。第二段。', '先想一遍', REASONING_USAGE) }],
       {
-        chatClock: fixedClock(FIXED_NOW, 2_500),
+        // 流式回合会调用 3 次 clock.now()：开始 / 首字 / 结束（0 → 1250 → 2500）
+        chatClock: fixedClock(FIXED_NOW, 1_250),
       },
     );
     try {
@@ -722,6 +726,7 @@ describe('内置对话：三个呈现字段（96 §3.5）', () => {
       const agent = text.split('event: agent\ndata: ')[1]?.split('\n\n')[0] ?? '';
       const payload = JSON.parse(agent) as Record<string, unknown>;
       expect(payload['reasoning']).toBe('先想一遍');
+      expect(payload['ttft_ms']).toBe(1_250);
       expect(payload['duration_ms']).toBe(2_500);
       expect(payload['usage']).toEqual({
         input_tokens: 12,
@@ -729,6 +734,46 @@ describe('内置对话：三个呈现字段（96 §3.5）', () => {
         total_tokens: 20,
         reasoning_tokens: 5,
       });
+    } finally {
+      await close(h);
+    }
+  });
+
+  it('真流式 SSE：agent 汇总帧同时给出 ttft_ms 与 duration_ms，且非流式不给 ttft_ms', async () => {
+    // 时钟序列：startedAt=1000 → 首个 delta 到达=1400 (ttft=400) → 回合结束=3000 (duration=2000)
+    const ticks = [1_000, 1_400, 3_000];
+    let idx = 0;
+    const stepClock: Clock = { now: () => ticks[Math.min(idx++, ticks.length - 1)]! };
+    const sseChunks = [
+      `data: ${JSON.stringify({ id: 'c1', model: 'deepseek-chat', choices: [{ index: 0, delta: { reasoning_content: '想一下' } }] })}\n\n`,
+      `data: ${JSON.stringify({ id: 'c1', model: 'deepseek-chat', choices: [{ index: 0, delta: { content: '你好世界' } }] })}\n\n`,
+      `data: ${JSON.stringify({ id: 'c1', model: 'deepseek-chat', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: REASONING_USAGE })}\n\n`,
+      'data: [DONE]\n\n',
+    ];
+    const h = await build(
+      [{ headers: { 'content-type': 'text/event-stream' }, chunks: sseChunks }],
+      { chatClock: stepClock },
+    );
+    try {
+      const res = await fetch(`${h.baseUrl}/admin/api/chat`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${h.adminToken}`,
+        },
+        body: JSON.stringify({
+          messages: [{ role: 'user', content: '打个招呼' }],
+          stream: true,
+        }),
+      });
+      const text = await res.text();
+      expect(res.status).toBe(200);
+      const agent = text.split('event: agent\ndata: ')[1]?.split('\n\n')[0] ?? '';
+      const payload = JSON.parse(agent) as Record<string, unknown>;
+      expect(payload['ttft_ms']).toBe(400);
+      expect(payload['duration_ms']).toBe(2_000);
+      expect(payload['reply']).toBe('你好世界');
+      expect(payload['reasoning']).toBe('想一下');
     } finally {
       await close(h);
     }

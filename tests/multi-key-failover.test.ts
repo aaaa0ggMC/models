@@ -436,7 +436,7 @@ describe('S5 换钥：什么码换、什么码不换', () => {
     const h = await build([{ status: 401, body: upstreamErr(401, 'key dead') }], {});
     const out = await run(h);
     expect(out.status).toBe(401);
-    expect(out.text).toBe('key dead');
+    expect(out.text).toBe('[上游 HTTP 401] key dead');
     expect(h.transport.requests).toHaveLength(1);
     await close(h);
   });
@@ -452,7 +452,7 @@ describe('S5 换钥：什么码换、什么码不换', () => {
     );
     const out = await run(h);
     expect(out.status).toBe(429);
-    expect(out.text).toBe('rate limit');
+    expect(out.text).toBe('[上游 HTTP 429] rate limit');
     expect(h.transport.requests).toHaveLength(3);
     await close(h);
   });

@@ -54,11 +54,15 @@ export function VirtualKeysPage(): React.JSX.Element {
   const [expireDays, setExpireDays] = useState<string>('');
   const [selectedProviders, setSelectedProviders] = useState<Set<string>>(new Set());
   const [selectedModels, setSelectedModels] = useState<Set<string>>(new Set());
+  const [modelSearch, setModelSearch] = useState<string>('');
   const [selectedModalities, setSelectedModalities] = useState<Set<string>>(new Set());
   const [selectedAllowedPlugins, setSelectedAllowedPlugins] = useState<Set<string>>(new Set());
   const [selectedDisabledPlugins, setSelectedDisabledPlugins] = useState<Set<string>>(new Set());
   const [allowStreaming, setAllowStreaming] = useState<boolean>(true);
   const [allowMessagePersistence, setAllowMessagePersistence] = useState<boolean>(false);
+  const [isDebug, setIsDebug] = useState<boolean>(false);
+  const [allowedIpsInput, setAllowedIpsInput] = useState<string>('');
+  const [purgingDebug, setPurgingDebug] = useState<boolean>(false);
   const [rpmInput, setRpmInput] = useState<string>('');
   const [tpmInput, setTpmInput] = useState<string>('');
   const [budgetUsdInput, setBudgetUsdInput] = useState<string>('');
@@ -129,10 +133,41 @@ export function VirtualKeysPage(): React.JSX.Element {
   );
 
   const uniqueAvailableModels = useMemo(() => {
-    const s = new Set<string>();
-    for (const o of availability.options) s.add(o.model);
-    return Array.from(s).sort();
-  }, [availability.options]);
+    const routeModels = new Set<string>();
+    for (const c of capabilities) {
+      if (c.access_path === 'router.graph' && c.availability !== 'unconfigured') {
+        routeModels.add(c.model);
+      }
+    }
+    const normalModels = new Set<string>();
+    // 优先展示带命名空间的完整模型名（与 /v1/models 对齐），未配命名空间用裸名
+    const capByKey = new Map<string, string>();
+    for (const c of capabilities) {
+      capByKey.set(`${c.access_path}::${c.model}`, c.namespaced_id ?? c.model);
+    }
+    for (const o of availability.options) {
+      const displayId = capByKey.get(`${o.accessPath}::${o.model}`) ?? o.model;
+      if (!routeModels.has(displayId)) normalModels.add(displayId);
+    }
+    // 保留已选但暂不在当前列表中的历史条目，避免编辑时丢勾选
+    for (const m of selectedModels) {
+      if (!routeModels.has(m)) normalModels.add(m);
+    }
+    return [
+      ...Array.from(routeModels)
+        .sort()
+        .map((id) => ({ id, isRoute: true })),
+      ...Array.from(normalModels)
+        .sort()
+        .map((id) => ({ id, isRoute: false })),
+    ];
+  }, [availability.options, capabilities, selectedModels]);
+
+  const filteredAvailableModels = useMemo(() => {
+    const q = modelSearch.trim().toLowerCase();
+    if (q === '') return uniqueAvailableModels;
+    return uniqueAvailableModels.filter((m) => m.id.toLowerCase().includes(q));
+  }, [uniqueAvailableModels, modelSearch]);
 
   const dataPlanePlugins = useMemo(
     () => plugins.filter((p) => p.mount_targets.includes('data_plane')),
@@ -146,11 +181,14 @@ export function VirtualKeysPage(): React.JSX.Element {
     setExpireDays('');
     setSelectedProviders(new Set());
     setSelectedModels(new Set());
+    setModelSearch('');
     setSelectedModalities(new Set());
     setSelectedAllowedPlugins(new Set());
     setSelectedDisabledPlugins(new Set());
     setAllowStreaming(true);
     setAllowMessagePersistence(false);
+    setIsDebug(false);
+    setAllowedIpsInput('');
     setRpmInput('');
     setTpmInput('');
     setBudgetUsdInput('');
@@ -166,11 +204,14 @@ export function VirtualKeysPage(): React.JSX.Element {
     );
     setSelectedProviders(new Set(vk.providers ?? []));
     setSelectedModels(new Set(vk.models ?? []));
+    setModelSearch('');
     setSelectedModalities(new Set(vk.allowed_modalities ?? []));
     setSelectedAllowedPlugins(new Set(vk.allowed_plugins ?? []));
     setSelectedDisabledPlugins(new Set(vk.disabled_plugins ?? []));
     setAllowStreaming(vk.allow_streaming !== false);
     setAllowMessagePersistence(vk.allow_message_persistence === true);
+    setIsDebug(vk.is_debug === true);
+    setAllowedIpsInput((vk.allowed_ips ?? []).join(', '));
     setRpmInput(vk.rate_limit?.rpm ? String(vk.rate_limit.rpm) : '');
     setTpmInput(vk.rate_limit?.tpm ? String(vk.rate_limit.tpm) : '');
     setBudgetUsdInput(vk.budget_micros ? String(vk.budget_micros / 1_000_000) : '');
@@ -196,6 +237,10 @@ export function VirtualKeysPage(): React.JSX.Element {
             : undefined;
       const budgetMicros =
         Number.isFinite(budgetUsd) && budgetUsd > 0 ? Math.round(budgetUsd * 1_000_000) : undefined;
+      const allowedIps = allowedIpsInput
+        .split(/[\s,;，；]+/)
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
 
       if (editingKey !== null) {
         await adminApi.updateVirtualKey(editingKey.key_id, {
@@ -209,6 +254,8 @@ export function VirtualKeysPage(): React.JSX.Element {
           disabled_plugins: Array.from(selectedDisabledPlugins),
           allow_streaming: allowStreaming,
           allow_message_persistence: allowMessagePersistence,
+          is_debug: isDebug,
+          allowed_ips: allowedIps,
           rate_limit: rateLimit ?? null,
           budget_micros: budgetMicros ?? null,
         });
@@ -234,6 +281,8 @@ export function VirtualKeysPage(): React.JSX.Element {
           : {}),
         ...(!allowStreaming ? { allow_streaming: false } : {}),
         ...(allowMessagePersistence ? { allow_message_persistence: true } : {}),
+        ...(isDebug ? { is_debug: true } : {}),
+        ...(allowedIps.length > 0 ? { allowed_ips: allowedIps } : {}),
         ...(rateLimit ? { rate_limit: rateLimit } : {}),
         ...(budgetMicros !== undefined ? { budget_micros: budgetMicros } : {}),
       });
@@ -328,6 +377,30 @@ export function VirtualKeysPage(): React.JSX.Element {
         helpSection="clientKey"
         actions={
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            {keys.some((k) => k.is_debug) && (
+              <button
+                type="button"
+                className="ag-btn"
+                disabled={purgingDebug}
+                onClick={async () => {
+                  setPurgingDebug(true);
+                  try {
+                    await adminApi.purgeDebugVirtualKeys();
+                    await loadAll();
+                  } catch (err) {
+                    setError(
+                      err instanceof ApiRequestError
+                        ? err.actionable
+                        : { category: '清理失败', message: err instanceof Error ? err.message : '操作失败' },
+                    );
+                  } finally {
+                    setPurgingDebug(false);
+                  }
+                }}
+              >
+                {purgingDebug ? '清理中…' : '清理调试密钥'}
+              </button>
+            )}
             {keys.length > 0 && (
               <button
                 type="button"
@@ -417,7 +490,10 @@ export function VirtualKeysPage(): React.JSX.Element {
                 {keys.map((vk) => (
                   <tr key={vk.key_id}>
                     <td>
-                      <div style={{ fontWeight: 600 }}>{vk.name}</div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span style={{ fontWeight: 600 }}>{vk.name}</span>
+                        {vk.is_debug && <StatusBadge tone="warning">调试</StatusBadge>}
+                      </div>
                       {vk.note && <div className="ag-secondary">{vk.note}</div>}
                     </td>
                     <td>
@@ -447,6 +523,13 @@ export function VirtualKeysPage(): React.JSX.Element {
                         ) : null}
                         {vk.allow_streaming === false && (
                           <StatusBadge tone="neutral">禁流式</StatusBadge>
+                        )}
+                        {vk.allowed_ips && vk.allowed_ips.length > 0 && (
+                          <span title={vk.allowed_ips.join(', ')}>
+                            <StatusBadge tone="warning">
+                              {vk.allowed_ips.length} 个 IP
+                            </StatusBadge>
+                          </span>
                         )}
                       </div>
                     </td>
@@ -575,6 +658,37 @@ export function VirtualKeysPage(): React.JSX.Element {
           />
         </div>
 
+        <div className="ag-field">
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <span className="ag-field-label" style={{ marginBottom: 0 }}>
+              调试密钥
+            </span>
+            <Switch
+              checked={isDebug}
+              onChange={(checked) => {
+                setIsDebug(checked);
+                if (checked && allowedIpsInput.trim() === '') {
+                  setAllowedIpsInput('127.0.0.1, ::1');
+                }
+              }}
+            />
+          </div>
+        </div>
+
+        <div className="ag-field">
+          <label className="ag-field-label" htmlFor="vk-allowed-ips">
+            <span>允许来源 IP</span>
+          </label>
+          <input
+            id="vk-allowed-ips"
+            type="text"
+            className="ag-input"
+            value={allowedIpsInput}
+            onChange={(e) => setAllowedIpsInput(e.target.value)}
+            placeholder="127.0.0.1, ::1, 10.0.0.0/8"
+          />
+        </div>
+
         {/* 限定可用渠道（数据驱动多选，不留空时仅允许选中项） */}
         {providers.length > 0 && (
           <div className="ag-field">
@@ -606,44 +720,88 @@ export function VirtualKeysPage(): React.JSX.Element {
           </div>
         )}
 
-        {/* 限定可用模型（数据驱动多选，仅列当前可用模型，97 §5 #5 & #6） */}
+        {/* 限定可用模型（数据驱动多选，含路由模型与搜索过滤，97 §5 #5 & #6） */}
         {uniqueAvailableModels.length > 0 && (
           <div className="ag-field">
-            <label className="ag-field-label">
+            <label
+              className="ag-field-label"
+              style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
+            >
               <span>限定模型（留空允许全部）</span>
+              <span className="ag-secondary" style={{ fontSize: 12 }}>
+                已选 {selectedModels.size} / {uniqueAvailableModels.length}
+              </span>
             </label>
+            <div style={{ display: 'flex', gap: 6, marginBottom: 8, alignItems: 'center' }}>
+              <input
+                type="search"
+                className="ag-input"
+                style={{ flex: 1 }}
+                value={modelSearch}
+                onChange={(e) => setModelSearch(e.target.value)}
+                placeholder="搜索模型名…"
+              />
+              <button
+                type="button"
+                className="ag-btn ag-btn-sm"
+                onClick={() => {
+                  setSelectedModels((prev) => {
+                    const next = new Set(prev);
+                    for (const m of filteredAvailableModels) next.add(m.id);
+                    return next;
+                  });
+                }}
+              >
+                全选当前
+              </button>
+              {selectedModels.size > 0 && (
+                <button
+                  type="button"
+                  className="ag-btn ag-btn-sm"
+                  onClick={() => setSelectedModels(new Set())}
+                >
+                  清空
+                </button>
+              )}
+            </div>
             <div
               style={{
                 display: 'flex',
                 gap: 6,
                 flexWrap: 'wrap',
-                maxHeight: 120,
+                maxHeight: 200,
                 overflowY: 'auto',
                 padding: 10,
                 border: '1px solid var(--ag-border)',
                 borderRadius: 'var(--ag-radius-sm)',
               }}
             >
-              {uniqueAvailableModels.map((m) => {
-                const active = selectedModels.has(m);
-                return (
-                  <button
-                    key={m}
-                    type="button"
-                    className={`ag-btn ag-btn-sm ag-mono${active ? ' ag-btn-primary' : ''}`}
-                    onClick={() => {
-                      setSelectedModels((prev) => {
-                        const next = new Set(prev);
-                        if (next.has(m)) next.delete(m);
-                        else next.add(m);
-                        return next;
-                      });
-                    }}
-                  >
-                    {m}
-                  </button>
-                );
-              })}
+              {filteredAvailableModels.length === 0 ? (
+                <span className="ag-secondary" style={{ fontSize: 12 }}>
+                  无匹配模型
+                </span>
+              ) : (
+                filteredAvailableModels.map((m) => {
+                  const active = selectedModels.has(m.id);
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      className={`ag-btn ag-btn-sm ag-mono${active ? ' ag-btn-primary' : ''}`}
+                      onClick={() => {
+                        setSelectedModels((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(m.id)) next.delete(m.id);
+                          else next.add(m.id);
+                          return next;
+                        });
+                      }}
+                    >
+                      {m.isRoute ? `[路由] ${m.id}` : m.id}
+                    </button>
+                  );
+                })
+              )}
             </div>
           </div>
         )}

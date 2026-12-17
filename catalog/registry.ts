@@ -273,8 +273,11 @@ export class ModelCatalog {
   // 查询
   // -------------------------------------------------------------------------
 
-  /** `GET /v1/models`。 */
-  async list(query: ModelQuery = {}): Promise<ModelListResponse> {
+  /** `GET /v1/models`。可选 `predicate` 在投影/分页前按完整记录过滤（例如 Virtual Key 作用域）。 */
+  async list(
+    query: ModelQuery = {},
+    predicate?: (record: CanonicalModelRecord) => boolean,
+  ): Promise<ModelListResponse> {
     await this.ready();
     const records = this.buildAll();
     const visible = records.filter((r) => {
@@ -286,6 +289,8 @@ export class ModelCatalog {
       if (this.isInternal(r) && query.include_internal !== true) return false;
       // 管理员在模型目录中显式关闭暴露的模型标识符不对外暴露
       if (this.isModelHidden?.(r.id) === true) return false;
+      // 调用方作用域过滤（在投影与分页前执行，确保 total/has_more 与 ?fields=id 都准确）
+      if (predicate !== undefined && !predicate(r)) return false;
       return true;
     });
     const matched = visible.filter((r) => matchesQuery(r, query));
@@ -360,12 +365,24 @@ export class ModelCatalog {
       if (existingIds.has(graph.id)) continue;
       existingIds.add(graph.id);
       const synthesized = synthesizeRouteGraphAbilities(graph, records);
+      const targetProviders = Array.from(
+        new Set(
+          (graph.nodes ?? [])
+            .filter(
+              (n): n is Extract<RouteGraph['nodes'][number], { kind: 'provider_target' }> =>
+                n.kind === 'provider_target',
+            )
+            .map((n) => n.target.provider)
+            .filter((p) => p !== ''),
+        ),
+      );
       records.push({
         id: graph.id,
         object: 'model',
         name: graph.label,
         owned_by: 'agentgateway-router',
         provider: 'router',
+        ...(targetProviders.length > 0 ? { target_providers: targetProviders } : {}),
         modalities: ['chat'],
         ...synthesized,
         ...(graph.created_at === undefined ? {} : { created: Math.floor(graph.created_at / 1000) }),
@@ -1158,24 +1175,55 @@ function synthesizeRouteGraphAbilities(
       return common.length > 0 ? Array.from(new Set(common)) : ['text' as T];
     };
 
+    const EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+    const sortEffortLevels = (levels: string[]): string[] => {
+      const rank = (lv: string): number => {
+        const idx = EFFORT_ORDER.indexOf(lv);
+        return idx === -1 ? EFFORT_ORDER.length : idx;
+      };
+      return [...levels].sort((a, b) => rank(a) - rank(b));
+    };
+    const effortAgg = (): EffortInfo | undefined => {
+      const efforts = matched
+        .map((r) => r.effort)
+        .filter((e): e is EffortInfo => e !== undefined && e.levels.length > 0);
+      if (efforts.length === 0) return undefined;
+      const rawLevels = useMax
+        ? Array.from(new Set(efforts.flatMap((e) => e.levels)))
+        : efforts[0]!.levels.filter((lv) => efforts.every((e) => e.levels.includes(lv)));
+      const levels = sortEffortLevels(Array.from(new Set(rawLevels)));
+      if (levels.length === 0) return undefined;
+      const defaultLevel = efforts
+        .map((e) => e.default)
+        .find((d): d is string => d !== undefined && levels.includes(d));
+      return {
+        levels,
+        ...(defaultLevel === undefined ? {} : { default: defaultLevel }),
+      };
+    };
+
     const tool_call = bools((r) => r.tool_call);
     const reasoning = bools((r) => r.reasoning);
     const structured_output = bools((r) => r.structured_output);
     const attachment = bools((r) => r.attachment);
+    const effort = effortAgg();
     const context_window = numAgg((r) => r.context_window);
     const max_output_tokens = numAgg((r) => r.max_output_tokens);
     const input_modalities = modalAgg((r) => r.input_modalities);
     const output_modalities = modalAgg((r) => r.output_modalities);
+    const pricing = matched.find((r) => r.pricing !== undefined)?.pricing;
 
     return {
       ...(tool_call === undefined ? {} : { tool_call }),
       ...(reasoning === undefined ? {} : { reasoning }),
       ...(structured_output === undefined ? {} : { structured_output }),
       ...(attachment === undefined ? {} : { attachment }),
+      ...(effort === undefined ? {} : { effort }),
       ...(context_window === undefined ? {} : { context_window }),
       ...(max_output_tokens === undefined ? {} : { max_output_tokens }),
       ...(input_modalities === undefined ? {} : { input_modalities }),
       ...(output_modalities === undefined ? {} : { output_modalities }),
+      ...(pricing === undefined ? {} : { pricing }),
     };
   };
 
@@ -1190,6 +1238,7 @@ function synthesizeRouteGraphAbilities(
     ...(custom.reasoning === undefined ? {} : { reasoning: custom.reasoning }),
     ...(custom.structured_output === undefined ? {} : { structured_output: custom.structured_output }),
     ...(custom.attachment === undefined ? {} : { attachment: custom.attachment }),
+    ...(custom.effort === undefined ? {} : { effort: custom.effort }),
     ...(custom.context_window === undefined ? {} : { context_window: custom.context_window }),
     ...(custom.max_output_tokens === undefined ? {} : { max_output_tokens: custom.max_output_tokens }),
     ...(custom.input_modalities === undefined ? {} : { input_modalities: custom.input_modalities }),

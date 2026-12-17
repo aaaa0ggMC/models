@@ -96,6 +96,7 @@ const MODELLED_REQUEST_KEYS: readonly string[] = [
   'messages',
   'tools',
   'tool_choice',
+  'web_search_options',
   // 模型与采样参数
   'model',
   'max_tokens', // 旧名；2026 协议变更后由 max_completion_tokens 取代（40 §2.2b）
@@ -588,42 +589,60 @@ export class OpenAIChatCodec implements Adaptor {
     profile: ProviderProfile | undefined,
   ): CanonicalTool[] {
     const raw = obj['tools'];
-    if (!Array.isArray(raw)) return [];
     const tools: CanonicalTool[] = [];
-    let toolIndex = 0;
-    for (const entry of raw) {
-      const t = asRecord(entry);
-      if (t === undefined) continue;
-      const type = typeof t['type'] === 'string' ? (t['type'] as string) : 'function';
-      const fn = asRecord(t['function']);
-      if (type === 'function' && fn !== undefined) {
-        tools.push({
-          type: 'function',
-          name: typeof fn['name'] === 'string' ? (fn['name'] as string) : '', // privacy-scan: ignore —— OpenAI function tool name 字段类型收窄，非姓名
-          ...(typeof fn['description'] === 'string'
-            ? { description: fn['description'] as string }
-            : {}),
-          parameters: (asRecord(fn['parameters']) ?? {}) as JSONSchema,
-          ...(typeof fn['strict'] === 'boolean' ? { strict: fn['strict'] as boolean } : {}),
-          _raw: t,
-        });
+    if (Array.isArray(raw)) {
+      let toolIndex = 0;
+      for (const entry of raw) {
+        const t = asRecord(entry);
+        if (t === undefined) continue;
+        const type = typeof t['type'] === 'string' ? (t['type'] as string) : 'function';
+        const fn = asRecord(t['function']);
+        if (type === 'function' && fn !== undefined) {
+          tools.push({
+            type: 'function',
+            name: typeof fn['name'] === 'string' ? (fn['name'] as string) : '', // privacy-scan: ignore —— OpenAI function tool name 字段类型收窄，非姓名
+            ...(typeof fn['description'] === 'string'
+              ? { description: fn['description'] as string }
+              : {}),
+            parameters: (asRecord(fn['parameters']) ?? {}) as JSONSchema,
+            ...(typeof fn['strict'] === 'boolean' ? { strict: fn['strict'] as boolean } : {}),
+            _raw: t,
+          });
+          toolIndex += 1;
+          continue;
+        }
+        // provider 专有 server tool → canonical BuiltinTool（上游原生执行，executor=provider）
+        const builtin = this.decodeBuiltinTool(type, t, profile);
+        if (builtin !== undefined) {
+          tools.push(builtin);
+          toolIndex += 1;
+          continue;
+        }
+        // 非 function 工具（builtin / 未来类型）：canonical 只有 FunctionTool | BuiltinTool
+        // 两种，未知类型**不猜也不丢**——进 raw.nodes，回写时原样还原（10 §7.1 节点级 raw）
+        warnings.push(`unknown_tool_type:${type}`);
+        nodes[`tool:${toolIndex}`] = entry;
         toolIndex += 1;
-        continue;
+        this.logger?.warn('openai.chat: 未建模的 tool 类型，进 raw.nodes 保留', { tool_type: type });
       }
-      // provider 专有 server tool → canonical BuiltinTool（上游原生执行，executor=provider）
-      const builtin = this.decodeBuiltinTool(type, t, profile);
-      if (builtin !== undefined) {
-        tools.push(builtin);
-        toolIndex += 1;
-        continue;
-      }
-      // 非 function 工具（builtin / 未来类型）：canonical 只有 FunctionTool | BuiltinTool
-      // 两种，未知类型**不猜也不丢**——进 raw.nodes，回写时原样还原（10 §7.1 节点级 raw）
-      warnings.push(`unknown_tool_type:${type}`);
-      nodes[`tool:${toolIndex}`] = entry;
-      toolIndex += 1;
-      this.logger?.warn('openai.chat: 未建模的 tool 类型，进 raw.nodes 保留', { tool_type: type });
     }
+
+    // OpenAI Chat 标准顶层联网搜索参数 `web_search_options` → canonical BuiltinTool('web_search')
+    const webSearchOptions = asRecord(obj['web_search_options']);
+    if (
+      webSearchOptions !== undefined &&
+      !tools.some((t) => t.type === 'builtin' && t.name === 'web_search')
+    ) {
+      tools.push({
+        type: 'builtin',
+        name: 'web_search',
+        config: { ...webSearchOptions },
+        native: { provider_tool_type: 'web_search_options' },
+        executor: 'provider',
+        _raw: webSearchOptions,
+      });
+    }
+
     return tools;
   }
 
@@ -858,7 +877,22 @@ export class OpenAIChatCodec implements Adaptor {
 
     if (payload.tools !== undefined && payload.tools.length > 0) {
       const profile = this.profileFor(ctx);
-      body['tools'] = payload.tools.map((tool) => this.encodeTool(tool, warn, profile));
+      const encodedTools: unknown[] = [];
+      for (const tool of payload.tools) {
+        if (
+          tool.type === 'builtin' &&
+          tool.name === 'web_search' &&
+          profile?.builtinToolWire?.(tool.name, FORMAT) === undefined &&
+          tool.native?.['provider_tool_type'] === 'web_search_options'
+        ) {
+          body['web_search_options'] = { ...tool.config };
+          continue;
+        }
+        encodedTools.push(this.encodeTool(tool, warn, profile));
+      }
+      if (encodedTools.length > 0) {
+        body['tools'] = encodedTools;
+      }
     }
     const toolChoice = this.encodeToolChoice(payload.tool_choice, req.raw.nodes);
     if (toolChoice !== undefined) body['tool_choice'] = toolChoice;
@@ -1854,13 +1888,21 @@ export class OpenAIChatCodec implements Adaptor {
           refusal?: string;
           /** part 边界帧（ir/stream.ts 的 PartBeginData / PartEndData，S8 现在走这条）。 */
           part?: StreamPart;
+          /** 显式边界阶段（S8 的 eventToFrameData 固定填入 'begin' | 'end'）。 */
+          phase?: 'begin' | 'end';
         };
         if (data.kind !== 'chat') return [];
 
-        // part 边界（S8 的 eventToFrameData 把 part.begin / part.end 折成
-        // `{kind:'chat', index, part}`；两者形状相同，用「这个 index 是否已开流」区分）
+        // part 边界（S8 的 eventToFrameData 带显式 phase；老帧无 phase 时回退到 openTools 状态推断）
         if (data.part !== undefined) {
-          return this.encodePartBoundary(data.part, data.index ?? 0, id, created, openTools);
+          return this.encodePartBoundary(
+            data.part,
+            data.index ?? 0,
+            id,
+            created,
+            openTools,
+            data.phase,
+          );
         }
 
         if (data.tool_input_json !== undefined) {
@@ -1981,18 +2023,50 @@ export class OpenAIChatCodec implements Adaptor {
     id: string,
     created: number,
     openTools: Map<number, { id: string; name: string; arguments: string }>,
+    phase?: 'begin' | 'end',
   ): string[] {
     if (part.type !== 'tool_use') return []; // text / thinking 的边界在 OpenAI 侧没有对应事件
     const toolId = part.id ?? '';
     const name = part.name ?? '';
 
+    const nonEmptyRawArgs =
+      typeof part.raw_arguments === 'string' && part.raw_arguments !== ''
+        ? part.raw_arguments
+        : undefined;
+    const hasNonEmptyArgs =
+      nonEmptyRawArgs !== undefined || Object.keys(part.input ?? {}).length > 0;
+    const finalArgs = nonEmptyRawArgs ?? (hasNonEmptyArgs ? JSON.stringify(part.input ?? {}) : '');
+
+    // 显式 begin（如 S8 或 meta 帧）：一律只开户并登记 openTools，不提前发出参数，
+    // 防止 openai-responses 等上游在 begin 上带 raw_arguments:'' 时跳过 openTools 登记
+    // 导致 part.end 误判“未发过分片”而把参数重复发第二遍。
+    if (phase === 'begin') {
+      openTools.set(index, { id: toolId, name, arguments: '' });
+      return [
+        sse({
+          id,
+          object: 'chat.completion.chunk',
+          created,
+          model: '',
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [
+                  { index, id: toolId, type: 'function', function: { name, arguments: '' } },
+                ],
+              },
+              finish_reason: null,
+            },
+          ],
+        }),
+      ];
+    }
+
     const open = openTools.get(index);
     if (open === undefined) {
-      // 没见过分片：若这个 part 已带完整参数（整块到达），直接把完整 tool_call 一次发出；
-      // 否则它是 begin——发 id/name，参数等后续分片
-      const hasCompleteArgs =
-        typeof part.raw_arguments === 'string' || Object.keys(part.input ?? {}).length > 0;
-      if (hasCompleteArgs) {
+      // 没见过分片（或无 begin 的整块到达，如 Gemini functionCall）
+      if (phase === 'end' || hasNonEmptyArgs) {
         return [
           sse({
             id,
@@ -2010,7 +2084,7 @@ export class OpenAIChatCodec implements Adaptor {
                       type: 'function',
                       function: {
                         name,
-                        arguments: part.raw_arguments ?? JSON.stringify(part.input ?? {}),
+                        arguments: finalArgs,
                       },
                     },
                   ],
@@ -2043,8 +2117,28 @@ export class OpenAIChatCodec implements Adaptor {
       ];
     }
 
-    // 已开流 = end：参数已分片发过，wire 侧无需再发
+    // 已开流 = end：若分片已发过（open.arguments 非空），wire 侧无需再发；
+    // 若 begin 后零分片但 end 带了非空完整参数，则仅补发参数分片。
     openTools.delete(index);
+    if (open.arguments === '' && finalArgs !== '') {
+      return [
+        sse({
+          id,
+          object: 'chat.completion.chunk',
+          created,
+          model: '',
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [{ index, function: { arguments: finalArgs } }],
+              },
+              finish_reason: null,
+            },
+          ],
+        }),
+      ];
+    }
     return [];
   }
 

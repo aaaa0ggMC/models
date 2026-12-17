@@ -42,6 +42,8 @@ import { AUDIO_PATH_PREFIX, MAX_AUDIO_BODY_BYTES } from './audio-endpoint.js';
 import type { SchemaEndpoints } from './schema-endpoint.js';
 import type { ChatImageBridge } from './chat-image-bridge.js';
 import type { ModalityMismatchGuard } from './error-guidance.js';
+import type { ModelAccessScope } from './models-endpoint.js';
+import type { SubscriptionQuotaEndpointPort } from './subscription-quota-endpoint.js';
 
 /**
  * 脱敏：只保留白名单头，其余丢弃（含鉴权头）。
@@ -57,6 +59,7 @@ const ALLOWED_HEADERS = new Set([
   'content-length',
   'accept',
   'x-agentgateway-format',
+  'x-ag-plugins',
   'traceparent',
   'user-agent',
 ]);
@@ -128,8 +131,11 @@ const ROUTES: Array<{ pattern: RegExp; format: FormatId }> = [
  * 例外。见 http/models-endpoint.ts。
  */
 export interface ModelEndpointsPort {
-  listModels(query: URLSearchParams): Promise<{ status: number; body: unknown }>;
-  getModel(id: string): Promise<{ status: number; body: unknown }>;
+  listModels(
+    query: URLSearchParams,
+    scope?: ModelAccessScope,
+  ): Promise<{ status: number; body: unknown }>;
+  getModel(id: string, scope?: ModelAccessScope): Promise<{ status: number; body: unknown }>;
   adminModelsSync(request: {
     method: 'GET' | 'POST';
     authorization?: string;
@@ -146,6 +152,8 @@ const MODELS_DETAIL_PREFIX = '/v1/models/';
 const ADMIN_SYNC_PATH = '/ag/models/sync';
 /** 独立工具端点前缀（DeepSeek 全家桶；见 http/tools-endpoint.ts）。 */
 const TOOLS_PATH_PREFIX = '/v1/tools/';
+/** 订阅额度查询端点（数据面只读；见 http/subscription-quota-endpoint.ts）。 */
+const SUBSCRIPTION_QUOTA_PATH = '/v1/subscription/quota';
 
 export interface HttpServerOptions {
   port: number;
@@ -171,6 +179,8 @@ export interface HttpServerOptions {
   authenticator?: Authenticator;
   /** 模型目录端点（可选；不注入则 `/v1/models` 走 404）。 */
   models?: ModelEndpointsPort;
+  /** 订阅额度查询端点（GET /v1/subscription/quota；可选，自动受数据面鉴权保护）。 */
+  subscriptionQuota?: SubscriptionQuotaEndpointPort;
   /**
    * 独立工具端点（可选；不注入则 `/v1/tools/*` 走 404）。
    *
@@ -334,6 +344,7 @@ export function createHttpServer(options: HttpServerOptions): Server {
   const adminHandler = options.adminHandler;
   const authenticator = options.authenticator;
   const models = options.models;
+  const subscriptionQuota = options.subscriptionQuota;
   const tools = options.tools;
   const modalities = options.modalities;
   const audio = options.audio;
@@ -360,6 +371,7 @@ export function createHttpServer(options: HttpServerOptions): Server {
       schema,
       chatImageBridge,
       modalityMismatchGuard,
+      subscriptionQuota,
     ).catch((err) => {
       if (isClientDisconnectError(err)) {
         if (!res.writableEnded) res.destroy();
@@ -380,6 +392,21 @@ export function createHttpServer(options: HttpServerOptions): Server {
       }
     });
   });
+}
+
+function extractClientIp(req: IncomingMessage): string | undefined {
+  const remote = req.socket?.remoteAddress;
+  const normRemote = remote?.startsWith('::ffff:') ? remote.slice(7) : remote;
+  // 仅当直连来自本机回环（如 supervisor / 本地反代）时信任 x-forwarded-for 首跳
+  if (normRemote === '127.0.0.1' || normRemote === '::1') {
+    const xff = req.headers['x-forwarded-for'];
+    const raw = Array.isArray(xff) ? xff[0] : xff;
+    const first = raw?.split(',')[0]?.trim();
+    if (first !== undefined && first !== '') {
+      return first.startsWith('::ffff:') ? first.slice(7) : first;
+    }
+  }
+  return normRemote;
 }
 
 function isClientDisconnectError(err: unknown): boolean {
@@ -433,6 +460,7 @@ async function handleRequest(
   schema: SchemaEndpoints | undefined,
   chatImageBridge: ChatImageBridge | undefined,
   modalityMismatchGuard: ModalityMismatchGuard | undefined,
+  subscriptionQuota: SubscriptionQuotaEndpointPort | undefined,
 ): Promise<void> {
   const url = new URL(req.url ?? '/', 'http://localhost');
   const path = url.pathname;
@@ -457,6 +485,8 @@ async function handleRequest(
   // 自己在 S0 也鉴权（那是为了拿 key_id 做归因与限额），这里是为**不跑 S0 的注入
   // 端口**（models / tools / audio / modalities）补上同一道门。幂等且廉价（本地查一次）。
   let authKeyId: string | undefined;
+  let authScope: ModelAccessScope | undefined;
+  const clientIp = extractClientIp(req);
   if (isDataPlanePath(path)) {
     const gate = stealthGate?.();
     if (gate?.enabled && gate.key.trim() !== '') {
@@ -489,6 +519,7 @@ async function handleRequest(
       headers: rawHeaderRecord(req.headers),
       query: Object.fromEntries(url.searchParams),
       path,
+      ...(clientIp === undefined ? {} : { client_ip: clientIp }),
       raw_body: Buffer.alloc(0),
     });
     if (!auth.ok) {
@@ -498,6 +529,19 @@ async function handleRequest(
       return;
     }
     authKeyId = auth.key_id;
+    if (
+      auth.allowed_providers !== undefined ||
+      auth.allowed_models !== undefined ||
+      auth.allowed_modalities !== undefined
+    ) {
+      authScope = {
+        ...(auth.allowed_providers === undefined ? {} : { allowed_providers: auth.allowed_providers }),
+        ...(auth.allowed_models === undefined ? {} : { allowed_models: auth.allowed_models }),
+        ...(auth.allowed_modalities === undefined
+          ? {}
+          : { allowed_modalities: auth.allowed_modalities }),
+      };
+    }
   }
 
   // ---- 契约与自发现面：GET /v1/schema、GET /v1/schema/{id}、GET /v1/openapi.json ----
@@ -508,7 +552,28 @@ async function handleRequest(
 
   // ---- 元数据面：模型目录（GET /v1/models、GET /v1/models/{id}、/ag/models/sync）----
   if (models !== undefined && isModelsPath(path)) {
-    await handleModelsRequest(req, res, url, models);
+    await handleModelsRequest(req, res, url, models, authScope);
+    return;
+  }
+
+  // ---- 订阅额度查询（GET /v1/subscription/quota；数据面只读）----
+  if (subscriptionQuota !== undefined && path === SUBSCRIPTION_QUOTA_PATH) {
+    if ((req.method ?? 'GET') !== 'GET') {
+      res.writeHead(405, { 'content-type': 'application/json', allow: 'GET' });
+      res.end(JSON.stringify({ error: { message: '仅支持 GET', type: 'method_not_allowed' } }));
+      return;
+    }
+    const providerParam = url.searchParams.get('provider') ?? undefined;
+    const modelParam = url.searchParams.get('model') ?? undefined;
+    const refreshRaw = url.searchParams.get('refresh');
+    const refresh = refreshRaw === '1' || refreshRaw === 'true';
+    const result = await subscriptionQuota.getQuota({
+      ...(providerParam === undefined ? {} : { provider: providerParam }),
+      ...(modelParam === undefined ? {} : { model: modelParam }),
+      refresh,
+    });
+    res.writeHead(result.status, result.headers);
+    res.end(result.body);
     return;
   }
 
@@ -617,6 +682,7 @@ async function handleRequest(
         headers: sanitizeHeaders(req.headers),
         path,
         query: Object.fromEntries(url.searchParams.entries()),
+        ...(clientIp === undefined ? {} : { client_ip: clientIp }),
         abort_signal: clientAbort.signal,
         ...(() => {
           const material = buildAuthMaterial(req.headers, url.searchParams);
@@ -679,6 +745,7 @@ async function handleModelsRequest(
   res: ServerResponse,
   url: URL,
   models: ModelEndpointsPort,
+  scope?: ModelAccessScope,
 ): Promise<void> {
   const path = url.pathname;
   let result: { status: number; body: unknown };
@@ -687,7 +754,7 @@ async function handleModelsRequest(
     if (req.method !== 'GET') {
       result = { status: 405, body: methodNotAllowed() };
     } else {
-      result = await models.listModels(url.searchParams);
+      result = await models.listModels(url.searchParams, scope);
     }
   } else if (path === ADMIN_SYNC_PATH) {
     if (req.method !== 'GET' && req.method !== 'POST') {
@@ -706,7 +773,7 @@ async function handleModelsRequest(
     if (req.method !== 'GET') {
       result = { status: 405, body: methodNotAllowed() };
     } else {
-      result = await models.getModel(id);
+      result = await models.getModel(id, scope);
     }
   }
 

@@ -58,7 +58,7 @@ export class S7OnStreamChunk implements Stage {
 
     const streaming = state.shallow?.stream === true;
     const needsAggregate =
-      deps.pluginHost.streamSide().length > 0 || deps.pluginHost.responseSide().length > 0;
+      deps.pluginHost.streamSide(ctx).length > 0 || deps.pluginHost.responseSide(ctx).length > 0;
 
     if (state.canonical_stream !== undefined) {
       const source = state.canonical_stream;
@@ -69,7 +69,12 @@ export class S7OnStreamChunk implements Stage {
         for await (const ev of source) {
           const result = await deps.pluginHost.runOnStreamChunk(ev, ctx);
           if (result === null) {
-            if (ev.type === 'part.delta' && ev.delta.type === 'text') continue;
+            if (
+              ev.type === 'part.delta' &&
+              (ev.delta.type === 'text' || ev.delta.type === 'thinking')
+            ) {
+              continue;
+            }
             ctx.warn('plugin_dropped_non_text_frame');
             continue;
           }

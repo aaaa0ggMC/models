@@ -187,6 +187,16 @@ export class DataPlaneAuthenticator implements Authenticator {
               : 'API key 不存在';
         return { ok: false, error: authError(reason) };
       }
+      if (
+        resolved.key.allowed_ips !== undefined &&
+        resolved.key.allowed_ips.length > 0 &&
+        !isIpAllowed(request.client_ip, resolved.key.allowed_ips)
+      ) {
+        return {
+          ok: false,
+          error: authError('来源 IP 不在该 key 的允许列表中', 403),
+        };
+      }
       return this.toSuccess(resolved.key);
     }
 
@@ -268,6 +278,50 @@ export class DataPlaneAuthenticator implements Authenticator {
 }
 
 /** 鉴权失败。消息里**不含**调用方给的任何串。 */
+export function normalizeClientIp(raw: string | undefined): string {
+  if (raw === undefined) return '';
+  let ip = raw.trim().toLowerCase();
+  if (ip.startsWith('::ffff:')) ip = ip.slice(7);
+  const zoneIdx = ip.indexOf('%');
+  if (zoneIdx !== -1) ip = ip.slice(0, zoneIdx);
+  return ip;
+}
+
+function parseIpv4(ip: string): number | undefined {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return undefined;
+  let num = 0;
+  for (const p of parts) {
+    if (!/^\d+$/.test(p)) return undefined;
+    const n = Number(p);
+    if (n < 0 || n > 255) return undefined;
+    num = (num << 8) | n;
+  }
+  return num >>> 0;
+}
+
+export function isIpAllowed(clientIp: string | undefined, allowedIps: readonly string[]): boolean {
+  const norm = normalizeClientIp(clientIp);
+  if (norm === '') return false;
+  const clientV4 = parseIpv4(norm);
+  for (const rawRule of allowedIps) {
+    const rule = normalizeClientIp(rawRule);
+    if (rule === '') continue;
+    if (rule === '*' || rule === norm) return true;
+    // 支持 IPv4 CIDR（如 127.0.0.0/8、10.0.0.0/8、192.168.1.0/24）
+    const slash = rule.indexOf('/');
+    if (slash !== -1 && clientV4 !== undefined) {
+      const baseV4 = parseIpv4(rule.slice(0, slash));
+      const bits = Number.parseInt(rule.slice(slash + 1), 10);
+      if (baseV4 !== undefined && Number.isFinite(bits) && bits >= 0 && bits <= 32) {
+        const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
+        if ((clientV4 & mask) === (baseV4 & mask)) return true;
+      }
+    }
+  }
+  return false;
+}
+
 function authError(message: string, httpStatus = 401): CanonicalError {
   return createCanonicalError('auth_failed', message, 'req_auth', { http_status: httpStatus });
 }

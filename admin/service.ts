@@ -2797,6 +2797,8 @@ export class AdminService {
       ...(rec.allowed_modalities === undefined
         ? {}
         : { allowed_modalities: rec.allowed_modalities }),
+      ...(rec.is_debug === undefined ? {} : { is_debug: rec.is_debug }),
+      ...(rec.allowed_ips === undefined ? {} : { allowed_ips: rec.allowed_ips }),
       ...(rec.rate_limit === undefined ? {} : { rate_limit: rec.rate_limit }),
       ...(rec.budget_micros === undefined ? {} : { budget_micros: rec.budget_micros }),
       ...(rec.team_id === undefined ? {} : { team_id: rec.team_id }),
@@ -2856,6 +2858,14 @@ export class AdminService {
       ...(input.allowed_modalities === undefined
         ? {}
         : { allowed_modalities: input.allowed_modalities }),
+      ...(input.is_debug === undefined ? {} : { is_debug: input.is_debug }),
+      ...(input.allowed_ips === undefined
+        ? {}
+        : {
+            allowed_ips: input.allowed_ips
+              .map((s) => s.trim())
+              .filter((s) => s.length > 0),
+          }),
       ...(input.rate_limit === undefined ? {} : { rate_limit: input.rate_limit }),
       ...(input.budget_micros === undefined ? {} : { budget_micros: input.budget_micros }),
       ...(input.team_id === undefined ? {} : { team_id: input.team_id }),
@@ -2899,6 +2909,28 @@ export class AdminService {
     return deleted;
   }
 
+  /** 一键清理所有标记为 is_debug 的临时调试 key。 */
+  async purgeDebugVirtualKeys(actor: string): Promise<{ deleted: number; key_ids: string[] }> {
+    if (this.deps.virtualKeys === undefined) return { deleted: 0, key_ids: [] };
+    const all = await this.deps.virtualKeys.list();
+    const targets = all.filter((k) => k.is_debug === true);
+    const keyIds: string[] = [];
+    for (const k of targets) {
+      const ok = await this.deps.virtualKeys.delete(k.key_id);
+      if (ok) keyIds.push(k.key_id);
+    }
+    if (keyIds.length > 0) {
+      await this.audit(
+        actor,
+        'virtual_key.purge_debug',
+        'virtual_key/*',
+        'ok',
+        `deleted=${keyIds.length}`,
+      );
+    }
+    return { deleted: keyIds.length, key_ids: keyIds };
+  }
+
   async updateVirtualKey(
     actor: string,
     keyId: string,
@@ -2932,6 +2964,14 @@ export class AdminService {
         ...(patch.allowed_modalities === undefined
           ? {}
           : { allowed_modalities: patch.allowed_modalities }),
+        ...(patch.is_debug === undefined ? {} : { is_debug: patch.is_debug }),
+        ...(patch.allowed_ips === undefined
+          ? {}
+          : {
+              allowed_ips: patch.allowed_ips
+                .map((s) => s.trim())
+                .filter((s) => s.length > 0),
+            }),
         ...(patch.rate_limit === undefined ? {} : { rate_limit: patch.rate_limit }),
         ...(patch.budget_micros === undefined ? {} : { budget_micros: patch.budget_micros }),
         ...(patch.team_id === undefined ? {} : { team_id: patch.team_id }),

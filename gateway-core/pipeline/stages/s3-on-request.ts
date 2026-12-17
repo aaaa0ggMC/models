@@ -32,6 +32,7 @@
 
 import type { PipelineDeps, PipelineState, Stage } from '../types.js';
 import type { ShortCircuit } from '../../../ir/index.js';
+import { effectivePluginScope } from '../../../ir/index.js';
 import { injectDefaultBuiltinTools } from '../../builtin-tool-defaults.js';
 
 export class S3OnRequest implements Stage {
@@ -48,16 +49,24 @@ export class S3OnRequest implements Stage {
     this.injectProviderBuiltinTools(state, deps);
 
     // D-fastpath-1：**只有存在请求侧插件时**才物化完整 canonical。
-    // 没有插件时本阶段是纯 no-op——这是 fast path 不付完整解码代价的关键一环
-    // （长上下文大请求体在 fast path 下也不该为"一个空插件链"付出全量解码）。
-    const requestSidePlugins = deps.pluginHost.requestSide();
+    // 同时检查上下文级 full-canonical 插件（例如经 X-AG-Plugins: +name 临时开启），
+    // 确保单请求按需启用的 full-canonical 插件不会在 fast path 下被跳过，同时不破坏 envelope-only 语义。
+    const requestSidePlugins = deps.pluginHost.requestSide(ctx);
+    const hasCtxFullCanonical = [
+      ...requestSidePlugins,
+      ...deps.pluginHost.responseSide(ctx),
+      ...deps.pluginHost.streamSide(ctx),
+    ].some((p) => effectivePluginScope(p.manifest) === 'full-canonical');
+    if (ctx.fast_path && hasCtxFullCanonical) {
+      ctx.disableFastPath('per-request plugin active');
+    }
     if (requestSidePlugins.length === 0) {
       ctx.recordStage(this.id, deps.clock.now() - started, 'no-request-side-plugin');
       deps.metrics.increment('pipeline.stage', 1, { stage: this.id, result: 'noop' });
       return;
     }
 
-    let req = state.canonical_override ?? lazy.full();
+    let req = state.canonical_override ?? state.canonical ?? lazy.full();
     // S2 路由后把 provider 侧真实 model id 写进信封（ir/envelope.ts 的 resolved_model）：
     // 不写的话 encode 时 body.model 会是**客户端别名**（如 deepseek-flash-messages），
     // 上游对不上模型名直接 400；adaptor 查上游声明的行为约束也依赖这个 id。

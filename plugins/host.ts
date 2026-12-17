@@ -38,6 +38,7 @@ import type {
 } from '../ir/index.js';
 import type { JSONSchema } from '../ir/index.js';
 import { effectivePluginScope, validatePluginManifest } from '../ir/index.js';
+import { scopeKVNamespace } from '../storage/sqlite-plugin-kv.js';
 
 export interface PluginRuntimeStats {
   call_count: number;
@@ -101,7 +102,7 @@ export class PluginRegistrationError extends Error {
 
 export interface PluginHost {
   /** 注册插件。manifest 不合法时抛 PluginRegistrationError（启动即失败，不静默）。 */
-  register(plugin: Plugin, config?: unknown): void;
+  register(plugin: Plugin, config?: unknown, opts?: { enabled?: boolean }): void;
   /** 卸载插件（进程退出/热卸载）。 */
   unregister(name: string): void;
   /** 运行中启停；内部广播 onChange 让 fast path 准入失效重算（D-fastpath-2）。 */
@@ -118,12 +119,12 @@ export interface PluginHost {
   listLogs?(filter?: { plugin?: string; status?: 'ok' | 'error'; limit?: number }): PluginLogEntry[];
   clearLogs?(plugin?: string): void;
 
-  /** 各 hook 的插件列表（按 order 升序，已过滤 enabled）。 */
-  requestSide(): Plugin[];
-  responseSide(): Plugin[];
-  streamSide(): Plugin[];
-  errorSide(): Plugin[];
-  toolSide(): Plugin[];
+  /** 各 hook 的插件列表（按 order 升序，已过滤 enabled 与可选上下文作用域）。 */
+  requestSide(ctx?: RequestContext): Plugin[];
+  responseSide(ctx?: RequestContext): Plugin[];
+  streamSide(ctx?: RequestContext): Plugin[];
+  errorSide(ctx?: RequestContext): Plugin[];
+  toolSide(ctx?: RequestContext): Plugin[];
 
   /** 是否有任何 full-canonical 请求侧插件（onRequest；D-fastpath-2 的决定性输入）。 */
   hasFullCanonicalRequestSide(): boolean;
@@ -195,7 +196,7 @@ export class DefaultPluginHost implements PluginHost {
     this.defaultTimeoutMs = ms;
   }
 
-  register(plugin: Plugin, config: unknown = {}): void {
+  register(plugin: Plugin, config: unknown = {}, opts?: { enabled?: boolean }): void {
     const errors = validatePluginManifest(plugin.manifest);
     if (errors.length > 0) {
       throw new PluginRegistrationError(`插件 manifest 不合法:\n- ${errors.join('\n- ')}`);
@@ -215,7 +216,7 @@ export class DefaultPluginHost implements PluginHost {
     this.registrations.set(plugin.manifest.name, {
       plugin,
       config: cfgObj,
-      enabled: true,
+      enabled: opts?.enabled ?? true,
       mountTargets: defaultTargets,
       stats: {
         call_count: 0,
@@ -225,6 +226,28 @@ export class DefaultPluginHost implements PluginHost {
         hook_counts: {},
       },
     });
+    if (plugin.init !== undefined) {
+      const scopedServices: GatewayServices = {
+        ...this.services,
+        kv: scopeKVNamespace(this.services.kv, plugin.manifest.name),
+      };
+      try {
+        const res = plugin.init(cfgObj, scopedServices);
+        if (res !== undefined && typeof (res as Promise<void>).catch === 'function') {
+          void (res as Promise<void>).catch((err) => {
+            this.services.log.warn('plugin init 异步失败', {
+              plugin: plugin.manifest.name,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
+        }
+      } catch (err) {
+        this.services.log.warn('plugin init 同步失败', {
+          plugin: plugin.manifest.name,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
     this.emitChange();
   }
 
@@ -343,8 +366,8 @@ export class DefaultPluginHost implements PluginHost {
   ): PluginRegistration[] {
     return [...this.registrations.values()]
       .filter((r) => {
-        if (!r.enabled || !r.plugin.manifest.hooks.includes(hook)) return false;
-        if (ctx === undefined) return true;
+        if (!r.plugin.manifest.hooks.includes(hook)) return false;
+        if (ctx === undefined) return r.enabled;
         return this.shouldRunForContext(r, ctx);
       })
       .sort((a, b) => (a.plugin.manifest.order ?? 100) - (b.plugin.manifest.order ?? 100));
@@ -353,8 +376,14 @@ export class DefaultPluginHost implements PluginHost {
   private shouldRunForContext(reg: PluginRegistration, ctx: RequestContext): boolean {
     const target: PluginMountTarget = ctx.auth?.key_id === 'agent-builtin' ? 'agent' : 'data_plane';
     if (!reg.mountTargets.includes(target)) return false;
+    const name = reg.plugin.manifest.name;
+
+    // 1. 解析请求头 X-AG-Plugins（支持 +name 临时启用、-name 临时禁用）
+    const headerOverride = parseHeaderPluginOverride(ctx.client_raw_headers, name);
+    if (headerOverride === 'disable') return false;
+
     if (target === 'data_plane') {
-      const name = reg.plugin.manifest.name;
+      // Virtual Key 级黑白名单优先级高于请求头 +name
       if (ctx.auth?.disabled_plugins?.includes(name)) return false;
       if (
         ctx.auth?.allowed_plugins !== undefined &&
@@ -364,27 +393,36 @@ export class DefaultPluginHost implements PluginHost {
         return false;
       }
     }
+
+    // 未通过 +name 显式开启时，必须全局 enabled
+    if (!reg.enabled && headerOverride !== 'enable') return false;
+
+    // 2. 插件配置级细粒度作用域（scope_virtual_keys / scope_providers / scope_models）
+    if (headerOverride !== 'enable' && !matchesPluginScopeConfig(reg.config, ctx)) {
+      return false;
+    }
+
     return true;
   }
 
-  private byHook(hook: PluginManifest['hooks'][number]): Plugin[] {
-    return this.registrationsByHook(hook).map((r) => r.plugin);
+  private byHook(hook: PluginManifest['hooks'][number], ctx?: RequestContext): Plugin[] {
+    return this.registrationsByHook(hook, ctx).map((r) => r.plugin);
   }
 
-  requestSide(): Plugin[] {
-    return this.byHook('onRequest');
+  requestSide(ctx?: RequestContext): Plugin[] {
+    return this.byHook('onRequest', ctx);
   }
-  responseSide(): Plugin[] {
-    return this.byHook('onResponse');
+  responseSide(ctx?: RequestContext): Plugin[] {
+    return this.byHook('onResponse', ctx);
   }
-  streamSide(): Plugin[] {
-    return this.byHook('onStreamChunk');
+  streamSide(ctx?: RequestContext): Plugin[] {
+    return this.byHook('onStreamChunk', ctx);
   }
-  errorSide(): Plugin[] {
-    return this.byHook('onError');
+  errorSide(ctx?: RequestContext): Plugin[] {
+    return this.byHook('onError', ctx);
   }
-  toolSide(): Plugin[] {
-    return this.byHook('onToolCall');
+  toolSide(ctx?: RequestContext): Plugin[] {
+    return this.byHook('onToolCall', ctx);
   }
 
   hasFullCanonicalRequestSide(): boolean {
@@ -579,29 +617,35 @@ export class DefaultPluginHost implements PluginHost {
     ev: CanonicalStreamEvent,
     ctx: RequestContext,
   ): Promise<CanonicalStreamEvent | CanonicalStreamEvent[] | null> {
-    let current: CanonicalStreamEvent | CanonicalStreamEvent[] | null = ev;
+    let events: CanonicalStreamEvent[] = [ev];
     for (const reg of this.registrationsByHook('onStreamChunk', ctx)) {
       const plugin = reg.plugin;
       if (plugin.onStreamChunk === undefined) continue;
-      const single: CanonicalStreamEvent | null = Array.isArray(current)
-        ? (current[0] ?? null)
-        : current;
-      if (single === null) return null;
-      const out = await this.invoke<
-        CanonicalStreamEvent | CanonicalStreamEvent[] | null | undefined
-      >(
-        plugin,
-        'onStreamChunk',
-        (): MaybePromise<CanonicalStreamEvent | CanonicalStreamEvent[] | null | undefined> =>
-          plugin.onStreamChunk!(single, ctx),
-        ctx,
-        { skipOkLog: true },
-      );
-      if (!out.ok) continue; // 失败 → 透传原事件
-      if (out.value === undefined) continue;
-      current = out.value;
+      if (events.length === 0) return null;
+      const next: CanonicalStreamEvent[] = [];
+      for (const single of events) {
+        const out = await this.invoke<
+          CanonicalStreamEvent | CanonicalStreamEvent[] | null | undefined
+        >(
+          plugin,
+          'onStreamChunk',
+          (): MaybePromise<CanonicalStreamEvent | CanonicalStreamEvent[] | null | undefined> =>
+            plugin.onStreamChunk!(single, ctx),
+          ctx,
+          { skipOkLog: true },
+        );
+        if (!out.ok || out.value === undefined) {
+          next.push(single);
+          continue;
+        }
+        if (out.value === null) continue;
+        if (Array.isArray(out.value)) next.push(...out.value);
+        else next.push(out.value);
+      }
+      events = next;
     }
-    return current;
+    if (events.length === 0) return null;
+    return events.length === 1 ? events[0]! : events;
   }
 
   async runOnToolCall(call: ToolUsePart, ctx: RequestContext): Promise<ToolResultPart> {
@@ -667,4 +711,81 @@ function isShortCircuit<T>(value: PluginResult<T>): value is ShortCircuit {
     'short_circuit' in value &&
     value.short_circuit === true
   );
+}
+
+/**
+ * 解析客户端请求头 `X-AG-Plugins: +plugin-a,-plugin-b`。
+ * 大小写不敏感查找 header 名；同插件多次出现以最后一次为准。
+ */
+export function parseHeaderPluginOverride(
+  headers: Record<string, string> | undefined,
+  pluginName: string,
+): 'enable' | 'disable' | undefined {
+  if (headers === undefined) return undefined;
+  let raw: string | undefined;
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === 'x-ag-plugins') {
+      raw = v;
+      break;
+    }
+  }
+  if (raw === undefined || raw.trim() === '') return undefined;
+  let decision: 'enable' | 'disable' | undefined;
+  for (const token of raw.split(',')) {
+    const t = token.trim();
+    if (t === `+${pluginName}` || t === pluginName) {
+      decision = 'enable';
+    } else if (t === `-${pluginName}`) {
+      decision = 'disable';
+    }
+  }
+  return decision;
+}
+
+/**
+ * 检查插件配置中的细粒度作用域过滤（scope_virtual_keys / scope_providers / scope_models）。
+ * 未配置或空数组表示不限制该维度。
+ */
+function matchesPluginScopeConfig(config: Record<string, unknown>, ctx: RequestContext): boolean {
+  const vkFilter = asStringList(config['scope_virtual_keys']);
+  if (vkFilter.length > 0) {
+    const keyId = ctx.auth?.key_id ?? '';
+    if (!vkFilter.some((pat) => matchWildcard(pat, keyId))) return false;
+  }
+  const providerFilter = asStringList(config['scope_providers']);
+  if (providerFilter.length > 0) {
+    const provider = ctx.route?.provider ?? '';
+    if (!providerFilter.some((pat) => matchWildcard(pat, provider))) return false;
+  }
+  const modelFilter = asStringList(config['scope_models']);
+  if (modelFilter.length > 0) {
+    const model = ctx.route?.model ?? '';
+    const fullModel = ctx.route?.full_model_id ?? '';
+    if (
+      !modelFilter.some((pat) => matchWildcard(pat, model) || matchWildcard(pat, fullModel))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function asStringList(val: unknown): string[] {
+  if (Array.isArray(val)) {
+    return val.filter((x): x is string => typeof x === 'string' && x.trim() !== '').map((s) => s.trim());
+  }
+  if (typeof val === 'string' && val.trim() !== '') {
+    return val
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s !== '');
+  }
+  return [];
+}
+
+function matchWildcard(pattern: string, value: string): boolean {
+  if (pattern === '*' || pattern === value) return true;
+  if (!pattern.includes('*')) return false;
+  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+  return new RegExp(`^${escaped}$`).test(value);
 }

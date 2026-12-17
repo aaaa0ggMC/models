@@ -421,6 +421,8 @@ export interface CanonicalModelRecord {
    * 两个键都读才能发现"这个模型的全部可用名字"。
    */
   namespaced_ids?: string[];
+  /** 路由图模型（provider === 'router'）指向的上游 provider 清单，供按 key scope 过滤可见性。 */
+  target_providers?: string[];
   retired?: RetiredInfo;
 
   /**

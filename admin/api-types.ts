@@ -936,6 +936,8 @@ export interface VirtualKeyDto {
   allowed_plugins?: string[];
   disabled_plugins?: string[];
   allowed_modalities?: string[];
+  is_debug?: boolean;
+  allowed_ips?: string[];
   rate_limit?: { rpm?: number; tpm?: number };
   budget_micros?: number;
   team_id?: string;
@@ -972,6 +974,8 @@ export interface VirtualKeyCreateRequest {
   allowed_plugins?: string[];
   disabled_plugins?: string[];
   allowed_modalities?: string[];
+  is_debug?: boolean;
+  allowed_ips?: string[];
   rate_limit?: { rpm?: number; tpm?: number };
   budget_micros?: number;
   team_id?: string;
@@ -989,6 +993,8 @@ export interface VirtualKeyUpdateRequest {
   allowed_plugins?: string[];
   disabled_plugins?: string[];
   allowed_modalities?: string[];
+  is_debug?: boolean;
+  allowed_ips?: string[];
   rate_limit?: { rpm?: number; tpm?: number } | null;
   budget_micros?: number | null;
   team_id?: string | null;
@@ -1188,6 +1194,8 @@ export interface AgentChatResponse {
   error?: string;
   /** 回合计时（服务端用注入的 Clock 量，含上游与 agentic loop 全程）。 */
   duration_ms?: number;
+  /** 首字延迟（流式响应首个非空思考或正文 chunk 到达耗时；非流式或无输出时省略）。 */
+  ttft_ms?: number;
   /** token 用量（上游不给时省略）。 */
   usage?: AgentChatUsage;
 }

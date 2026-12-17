@@ -18,7 +18,7 @@
 import type { PipelineDeps, PipelineState, Stage } from '../types.js';
 import type { EncodedRequest } from '../../../adaptors/types.js';
 import { createCanonicalError } from '../../../ir/index.js';
-import { endpointPathFor } from '../provider-profile.js';
+import { endpointPathFor, mutateEncodedBodyFor } from '../provider-profile.js';
 
 export class S4Encode implements Stage {
   readonly id = 'S4';
@@ -71,8 +71,9 @@ export class S4Encode implements Stage {
       return;
     }
 
-    // 慢路径：物化完整 canonical 后编码（D-fastpath-1 的第二个物化触发点）
-    const req = state.canonical_override ?? lazy.full();
+    // 慢路径：优先消费 S3 插件改写后的 state.canonical（或工具循环的 canonical_override），
+    // 再兜底物化 lazy.full()（D-fastpath-1 的第二个物化触发点）。
+    const req = state.canonical_override ?? state.canonical ?? lazy.full();
     // 同 S3：补上 provider 侧真实 model id（S3 已物化时这里通常是同一对象）。
     if (req.resolved_model === undefined) req.resolved_model = ctx.route.model;
     // 40 §2.3：流式请求在 S4 自动补 include_usage，确保 OpenAI Chat 等上游在末 chunk 返回 usage
@@ -83,6 +84,7 @@ export class S4Encode implements Stage {
     state.materialized = true;
 
     const encoded = providerAdaptor.encode(req, ctx);
+    mutateEncodedBodyFor(deps.providerProfiles, ctx.route.access_path, encoded.body);
     const resolvedHint = resolveHintEndpointPath(hintEndpointPath, req.resolved_model ?? req.model);
     if (resolvedHint !== undefined) {
       encoded.path = resolvedHint;

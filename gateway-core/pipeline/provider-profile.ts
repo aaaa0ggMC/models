@@ -40,6 +40,42 @@ export function endpointPathFor(
   return profiles.forAccessPath(accessPath)?.endpointPath?.(accessPath);
 }
 
+/** 该 access path 是否要求上游强制流式（S5 建流 + S6 必要时聚合为非流式）。 */
+export function requiresUpstreamStreamFor(
+  profiles: ProviderProfileRegistry | undefined,
+  accessPath: string | undefined,
+): boolean {
+  if (profiles === undefined || accessPath === undefined) return false;
+  return profiles.forAccessPath(accessPath)?.requiresUpstreamStream?.(accessPath) === true;
+}
+
+/** 对已编码的上游 JSON 请求体执行 provider profile 专有修正（原地修改）。 */
+export function mutateEncodedBodyFor(
+  profiles: ProviderProfileRegistry | undefined,
+  accessPath: string | undefined,
+  body: unknown,
+): void {
+  if (profiles === undefined || accessPath === undefined) return;
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) return;
+  profiles
+    .forAccessPath(accessPath)
+    ?.mutateEncodedBody?.(body as Record<string, unknown>, accessPath);
+}
+
+/** 该 access path 是否存在请求体改写或强制上游流式需求（满足任一即不可走字节直通 fast path）。 */
+export function hasRequestMutationFor(
+  profiles: ProviderProfileRegistry | undefined,
+  accessPath: string | undefined,
+): boolean {
+  if (profiles === undefined || accessPath === undefined) return false;
+  const profile = profiles.forAccessPath(accessPath);
+  if (profile === undefined) return false;
+  return (
+    profile.mutateEncodedBody !== undefined ||
+    profile.requiresUpstreamStream?.(accessPath) === true
+  );
+}
+
 /**
  * 按 access path 查 provider profile，把厂商专有 usage 字段归一成 canonical。
  *

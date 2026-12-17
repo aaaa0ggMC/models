@@ -161,4 +161,159 @@ describe('OAuth 凭据与解析器', () => {
     expect(resolved.headers['chatgpt-account-id']).toBe('acct_xyz');
     expect(resolved.headers['OpenAI-Beta']).toBe('responses=experimental');
   });
+
+  it('Codex 模型清单解析支持 slug / display_name / context_window / supported_reasoning_levels', async () => {
+    const { decodeUpstreamModelsResponse } = await import('../admin/provider-models.js');
+    const decoded = decodeUpstreamModelsResponse({
+      models: [
+        {
+          slug: 'gpt-6.3-astra',
+          display_name: 'GPT-6.3-Astra',
+          context_window: 272000,
+          input_modalities: ['text', 'image'],
+          default_reasoning_level: 'medium',
+          supported_reasoning_levels: [
+            { effort: 'low', description: 'fast' },
+            { effort: 'medium', description: 'balanced' },
+            { effort: 'high', description: 'deep' },
+          ],
+          supported_in_api: true,
+        },
+        {
+          slug: 'hidden-web-only',
+          display_name: 'Web Only',
+          supported_in_api: false,
+        },
+      ],
+    });
+    expect(decoded.looksLikeList).toBe(true);
+    expect(decoded.data).toHaveLength(1);
+    expect(decoded.data[0]).toMatchObject({
+      id: 'gpt-6.3-astra',
+      name: 'GPT-6.3-Astra',
+      context_window: 272000,
+      input_modalities: ['text', 'image'],
+      reasoning: true,
+      effort: { levels: ['low', 'medium', 'high'], default: 'medium' },
+    });
+  });
+
+  it('openai-codex profile 强制 store:false、stream:true 并移除不支持的采样参数', async () => {
+    const { createOpenAICodexProfile } = await import('../providers/openai-codex/profile.js');
+    const profile = createOpenAICodexProfile();
+    expect(profile.requiresUpstreamStream?.('openai-codex.openai-responses')).toBe(true);
+    expect(profile.requiresUpstreamStream?.('openai.openai-responses')).toBe(false);
+
+    const body: Record<string, unknown> = {
+      model: 'gpt-6-luna',
+      input: 'hello',
+      stream: false,
+      temperature: 0.7,
+      top_p: 0.9,
+      stream_options: { include_usage: true },
+    };
+    profile.mutateEncodedBody?.(body, 'openai-codex.openai-responses');
+    expect(body['store']).toBe(false);
+    expect(body['stream']).toBe(true);
+    expect(body['input']).toEqual([
+      { role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+    ]);
+    expect(body['temperature']).toBeUndefined();
+    expect(body['top_p']).toBeUndefined();
+    expect(body['stream_options']).toBeUndefined();
+  });
+
+  it('aggregateStreamEventsToResponse 将上游流式事件聚合成非流式 CanonicalResponseEnvelope', async () => {
+    const { aggregateStreamEventsToResponse } = await import(
+      '../gateway-core/pipeline/stages/s6-provider-decode.js'
+    );
+    const { emptyUsage } = await import('../ir/index.js');
+    const usage = { ...emptyUsage('provider'), units: { tokens: { input: 10, output: 5 } } };
+    const env = aggregateStreamEventsToResponse(
+      [
+        { type: 'start', message: { model: 'gpt-6-luna', role: 'assistant' } },
+        { type: 'part.delta', index: 0, delta: { type: 'text', text: 'CODEX' } },
+        { type: 'part.delta', index: 0, delta: { type: 'text', text: '_OK' } },
+        { type: 'usage', usage },
+        { type: 'finish', finish_reason: 'stop', usage },
+      ],
+      'req_test_1',
+      'openai.responses',
+      'gpt-6-luna',
+    );
+    expect(env.kind).toBe('chat');
+    expect(env.finish_reason).toBe('stop');
+    expect(env.usage.units.tokens).toEqual({ input: 10, output: 5 });
+    const chatPayload = env.payload as { model?: string; message: { parts: unknown[] } };
+    expect(chatPayload.model).toBe('gpt-6-luna');
+    expect(chatPayload.message.parts).toEqual([{ type: 'text', text: 'CODEX_OK' }]);
+  });
+
+  it('GET /v1/subscription/quota 计算短期/周额度耗尽状态与冷却刷新', async () => {
+    const { createSubscriptionQuotaEndpoint } = await import(
+      '../http/subscription-quota-endpoint.js'
+    );
+    const { DefaultRoutingTelemetryHub } = await import('../gateway-core/routing-telemetry.js');
+    let nowMs = 1_797_500_000_000;
+    const clock = { now: () => nowMs };
+    const telemetry = new DefaultRoutingTelemetryHub({ clock });
+    let refreshCalls = 0;
+    const ep = createSubscriptionQuotaEndpoint({
+      telemetry,
+      clock,
+      refreshCooldownMs: 15_000,
+      refreshTelemetry: async () => {
+        refreshCalls += 1;
+        telemetry.updateSubscriptionQuota('openai-codex', {
+          balance_supported: true,
+          quota_status: 'ok',
+          plan_type: 'plus',
+          h5: { used_percent: 100, reset_after_seconds: 600, reset_at: Math.floor(nowMs / 1000) + 600 },
+          weekly: { used_percent: 20, reset_after_seconds: 86400, reset_at: Math.floor(nowMs / 1000) + 86400 },
+          fetched_at: nowMs,
+        });
+      },
+    });
+
+    const r1 = await ep.getQuota({ model: 'models/openai-codex/gpt-6-luna', refresh: true });
+    expect(r1.status).toBe(200);
+    const b1 = JSON.parse(r1.body) as Record<string, unknown>;
+    expect(b1['provider']).toBe('openai-codex');
+    expect(b1['supported']).toBe(true);
+    expect(b1['available']).toBe(false);
+    expect(b1['short_window_exhausted']).toBe(true);
+    expect(b1['weekly_exhausted']).toBe(false);
+    expect(b1['limiting_window']).toBe('h5');
+    expect(b1['reset_after_seconds']).toBe(600);
+    expect(refreshCalls).toBe(1);
+
+    // 冷却窗口内再次 refresh=true 不重复打上游
+    nowMs += 5_000;
+    await ep.getQuota({ model: 'openai-codex/gpt-6-luna', refresh: true });
+    expect(refreshCalls).toBe(1);
+
+    // 周额度耗尽时标记 weekly_exhausted = true
+    telemetry.updateSubscriptionQuota('openai-codex', {
+      balance_supported: true,
+      quota_status: 'ok',
+      plan_type: 'plus',
+      h5: { used_percent: 100, reset_after_seconds: 600 },
+      weekly: { used_percent: 100, reset_after_seconds: 259200 },
+      fetched_at: nowMs,
+    });
+    const r2 = await ep.getQuota({ provider: 'openai-codex' });
+    const b2 = JSON.parse(r2.body) as Record<string, unknown>;
+    expect(b2['weekly_exhausted']).toBe(true);
+    expect(b2['available']).toBe(false);
+  });
+
+  it('虚拟 key IP 白名单校验（精确 IP / IPv4-mapped IPv6 / CIDR）', async () => {
+    const { isIpAllowed } = await import('../auth/data-plane.js');
+    expect(isIpAllowed('127.0.0.1', ['127.0.0.1'])).toBe(true);
+    expect(isIpAllowed('::ffff:127.0.0.1', ['127.0.0.1'])).toBe(true);
+    expect(isIpAllowed('::1', ['127.0.0.1', '::1'])).toBe(true);
+    expect(isIpAllowed('10.114.51.68', ['10.0.0.0/8'])).toBe(true);
+    expect(isIpAllowed('192.168.1.5', ['10.0.0.0/8', '127.0.0.1'])).toBe(false);
+    expect(isIpAllowed(undefined, ['127.0.0.1'])).toBe(false);
+  });
 });

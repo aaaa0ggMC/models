@@ -68,7 +68,7 @@ import type {
   UnknownPart,
   VideoPart,
 } from '../../ir/index.js';
-import { CTX_STATE_KEYS, IR_VERSION, emptyUsage } from '../../ir/index.js';
+import { CTX_STATE_KEYS, IR_VERSION, createCanonicalError, emptyUsage } from '../../ir/index.js';
 import type { Adaptor, AdaptorMeta, EncodedRequest, RequestEnvelopeShallow } from '../types.js';
 import type { ProviderProfileRegistry } from '../../di/ports.js';
 import {
@@ -493,6 +493,26 @@ export class GeminiGenerateContentCodec implements Adaptor {
       }
     }
 
+    // Gemini API 要求：当 Built-in 工具（如 googleSearch / urlContext / codeExecution）与
+    // Function calling 同时存在时，必须启用 toolConfig.includeServerSideToolInvocations = true，
+    // 否则上游直接返回 HTTP 400 INVALID_ARGUMENT。
+    if (payload.tools !== undefined && payload.tools.length > 0) {
+      const hasFn = payload.tools.some((t) => t.type === 'function');
+      const hasBuiltin = payload.tools.some((t) => t.type === 'builtin');
+      if (hasFn && hasBuiltin) {
+        const existingToolConfig = asRecord(body['toolConfig']) ?? {};
+        if (
+          existingToolConfig['includeServerSideToolInvocations'] === undefined &&
+          existingToolConfig['include_server_side_tool_invocations'] === undefined
+        ) {
+          body['toolConfig'] = {
+            ...existingToolConfig,
+            includeServerSideToolInvocations: true,
+          };
+        }
+      }
+    }
+
     // generationConfig + safetySettings
     if (payload.params !== undefined) {
       const { generationConfig, safetySettings } = encodeParams(
@@ -648,6 +668,12 @@ export class GeminiGenerateContentCodec implements Adaptor {
   // -------------------------------------------------------------------------
 
   encodeResponse(res: CanonicalResponseEnvelope, _ctx: RequestContext): unknown {
+    // 20 §7.2：错误信封按 Google RPC / Gemini 错误体 `{ error: { code, message, status } }` 编码，
+    // 绝不包装成 `candidates` 导致 Gemini SDK / 客户端看不到任何错误信息。
+    if (res.finish_reason === 'error') {
+      return encodeGeminiErrorBody(res);
+    }
+
     const payload = res.payload as ChatResponsePayload;
     const sameFormat = res.raw.source_provider === FORMAT;
     const warnings: string[] = [];
@@ -735,6 +761,39 @@ export class GeminiGenerateContentCodec implements Adaptor {
     for await (const rawItem of stream) {
       const obj = parseStreamChunk(rawItem);
       if (obj === undefined) continue;
+
+      // Gemini streamGenerateContent 出错时可能在 SSE 帧内返回 `{ error: { code, message, status, details } }`
+      const streamErr = asRecord(obj['error']);
+      if (streamErr !== undefined) {
+        const errCode = typeof streamErr['code'] === 'number' ? streamErr['code'] : 502;
+        const errStatus = asString(streamErr['status']);
+        const baseMsg = asString(streamErr['message']) ?? `Gemini upstream stream error (${errCode})`;
+        const detailSummary = formatGeminiErrorDetails(streamErr['details']);
+        const fullMsg =
+          detailSummary !== '' && !baseMsg.includes(detailSummary)
+            ? `${baseMsg} (${detailSummary})`
+            : baseMsg;
+        yield nextFrame('error', {
+          error: createCanonicalError(
+            errCode === 401 || errCode === 403
+              ? 'auth_failed'
+              : errCode === 429
+                ? 'rate_limited'
+                : 'upstream_error',
+            fullMsg,
+            ctx.request_id,
+            {
+              http_status: errCode >= 400 && errCode < 600 ? errCode : 502,
+              retryable: errCode === 429 || errCode >= 500,
+              ...(errStatus === undefined ? {} : { provider_code: errStatus }),
+              raw: obj,
+            },
+          ),
+          fatal: true,
+        });
+        ended = true;
+        return;
+      }
 
       if (!started) {
         started = true;
@@ -1812,7 +1871,7 @@ function encodeTools(tools: CanonicalTool[]): Array<Record<string, unknown>> {
 
   for (const tool of tools) {
     if (tool.type === 'function') {
-      const sanitized = sanitizeJsonSchemaForGemini(tool.parameters);
+      const sanitized = sanitizeJsonSchemaForGemini(tool.parameters, undefined, undefined, true);
       const props = asRecord(sanitized['properties']);
       const hasNonEmptyProps = props !== undefined && Object.keys(props).length > 0;
       const isEmptyObject =
@@ -1903,7 +1962,12 @@ function encodeParams(
       gen['responseMimeType'] = 'application/json';
     } else if (params.response_format.type === 'json_schema' && params.response_format.json_schema !== undefined) {
       gen['responseMimeType'] = 'application/json';
-      gen['responseSchema'] = sanitizeJsonSchemaForGemini(params.response_format.json_schema.schema);
+      gen['responseSchema'] = sanitizeJsonSchemaForGemini(
+        params.response_format.json_schema.schema,
+        undefined,
+        undefined,
+        true,
+      );
     } else if (params.response_format.type === 'text') {
       gen['responseMimeType'] = 'text/plain';
     }
@@ -2087,41 +2151,96 @@ function normalizeGeminiSchemaToJsonSchema(raw: unknown): JSONSchema {
   return out as JSONSchema;
 }
 
-const GEMINI_ALLOWED_FORMATS = new Set(['enum', 'date-time', 'float', 'double', 'int32', 'int64']);
+const GEMINI_STRING_FORMATS = new Set(['enum', 'date-time']);
+const GEMINI_INTEGER_FORMATS = new Set(['int32', 'int64']);
+const GEMINI_NUMBER_FORMATS = new Set(['float', 'double']);
+const GEMINI_FREE_OBJECT_HINT = 'A JSON object, written as JSON text.';
+
+function isCompatibleGeminiFormat(format: string, type: unknown): boolean {
+  if (type === 'string') return GEMINI_STRING_FORMATS.has(format);
+  if (type === 'integer') return GEMINI_INTEGER_FORMATS.has(format);
+  if (type === 'number') return GEMINI_NUMBER_FORMATS.has(format);
+  return false;
+}
+
+function resolveLocalRef(
+  ref: string,
+  defs: Record<string, unknown>,
+  rootSchema?: Record<string, unknown>,
+): unknown {
+  const match = /^#\/(.+)$/.exec(ref);
+  if (match?.[1] === undefined) return undefined;
+  const segments = match[1].split('/').map((s) => s.replace(/~1/g, '/').replace(/~0/g, '~'));
+  if ((segments[0] === '$defs' || segments[0] === 'definitions') && segments.length >= 2) {
+    let cur: unknown = defs[segments[1]!];
+    for (let i = 2; i < segments.length && cur !== undefined; i += 1) {
+      const rec = asRecord(cur);
+      cur = rec?.[segments[i]!];
+    }
+    if (cur !== undefined) return cur;
+  }
+  if (rootSchema !== undefined) {
+    let cur: unknown = rootSchema;
+    for (const seg of segments) {
+      const rec = asRecord(cur);
+      if (rec === undefined) return undefined;
+      cur = rec[seg];
+    }
+    return cur;
+  }
+  return undefined;
+}
 
 /**
- * 将标准 JSON Schema 严格规整为 Gemini OpenAPI-3.0 Schema 子集：
- *   - 展开 `$ref`（支持 `$defs` / `definitions`）；
+ * 将标准 JSON Schema 严格规整为 Gemini OpenAPI-3.0 Schema 子集（借鉴 yetone/magpie 实践）：
+ *   - 展开本地 `$ref`（支持 `$defs` / `definitions` / JSON Pointer 嵌套路径，循环引用兜底 string）；
+ *   - 处理 boolean schema（`true` → string，`false` 在父级跳过）与 `prefixItems` 元组数组；
  *   - `type: ["string", "null"]` → `type: "string", nullable: true`；
- *   - `const` → `enum: [val]`；`oneOf` → `anyOf`；`allOf` 合并 `properties`/`required`；
- *   - 仅保留 Gemini 接受的白名单字段（剔除 `$schema` / `additionalProperties` / `default` / `pattern` 等）；
- *   - 过滤掉 `required` 中未在 `properties` 声明的键；`object` 无属性时省略空 `properties`。
+ *   - `const` / `enum` 强制 `type: "string"`（Gemini `Schema.enum` 仅允许 STRING）；
+ *   - `oneOf` → `anyOf`（不与同级 `type` 并存；根节点 `anyOf` 扁平化为 `object`）；
+ *   - `allOf` 合并 `properties`/`required` 并校验 `required` 键存在性；
+ *   - 仅保留 Gemini 接受的白名单字段与类型匹配的 `format` / `minItems` / `maxItems`；
+ *   - 嵌套空/自由对象（`{ type: "object" }` 无 `properties`）降级为带 JSON 提示的 `string`，
+ *     避免 Google API 报 `properties: should be non-empty for OBJECT type` 400。
  */
 function sanitizeJsonSchemaForGemini(
   raw: unknown,
   rootDefs?: Record<string, unknown>,
   seenRefs?: Set<string>,
+  isRoot = false,
+  rootSchema?: Record<string, unknown>,
 ): Record<string, unknown> {
+  if (raw === true) {
+    return { type: isRoot ? 'object' : 'string' };
+  }
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-    return { type: 'object' };
+    return { type: isRoot ? 'object' : 'string' };
   }
   const obj = raw as Record<string, unknown>;
+  const effectiveRoot = rootSchema ?? obj;
+  const localDefs = asRecord(obj['$defs']) ?? asRecord(obj['definitions']);
   const defs =
-    rootDefs ??
-    asRecord(obj['$defs']) ??
-    asRecord(obj['definitions']) ??
-    {};
+    rootDefs === undefined
+      ? (localDefs ?? {})
+      : localDefs === undefined
+        ? rootDefs
+        : { ...rootDefs, ...localDefs };
   const seen = seenRefs ?? new Set<string>();
 
   // 1. 展开本地 $ref
   const ref = asString(obj['$ref']);
-  if (ref !== undefined && !seen.has(ref)) {
-    const match = /^#\/(?:\$defs|definitions)\/(.+)$/.exec(ref);
-    const target = match?.[1] !== undefined ? defs[match[1]] : undefined;
+  if (ref !== undefined) {
+    if (seen.has(ref)) {
+      return {
+        type: isRoot ? 'object' : 'string',
+        ...(typeof obj['description'] === 'string' ? { description: obj['description'] } : {}),
+      };
+    }
+    const target = resolveLocalRef(ref, defs, effectiveRoot);
     if (target !== undefined) {
       const nextSeen = new Set(seen);
       nextSeen.add(ref);
-      const resolved = sanitizeJsonSchemaForGemini(target, defs, nextSeen);
+      const resolved = sanitizeJsonSchemaForGemini(target, defs, nextSeen, isRoot, effectiveRoot);
       if (typeof obj['description'] === 'string' && resolved['description'] === undefined) {
         resolved['description'] = obj['description'];
       }
@@ -2129,13 +2248,14 @@ function sanitizeJsonSchemaForGemini(
     }
   }
 
-  // 2. 合并 allOf
+  // 2. 合并 allOf（同时并入同级 properties/required）
   if (Array.isArray(obj['allOf']) && obj['allOf'].length > 0) {
     const mergedProps: Record<string, unknown> = {};
     const mergedReq = new Set<string>();
     let base: Record<string, unknown> = {};
     for (const sub of obj['allOf']) {
-      const s = sanitizeJsonSchemaForGemini(sub, defs, seen);
+      if (sub === false) continue;
+      const s = sanitizeJsonSchemaForGemini(sub, defs, seen, false, effectiveRoot);
       base = { ...base, ...s };
       const sp = asRecord(s['properties']);
       if (sp !== undefined) Object.assign(mergedProps, sp);
@@ -2145,12 +2265,29 @@ function sanitizeJsonSchemaForGemini(
         }
       }
     }
+    const ownProps = asRecord(obj['properties']);
+    if (ownProps !== undefined) {
+      for (const [pk, pv] of Object.entries(ownProps)) {
+        if (pv === false) continue;
+        mergedProps[pk] = sanitizeJsonSchemaForGemini(pv, defs, seen, false, effectiveRoot);
+      }
+    }
+    if (Array.isArray(obj['required'])) {
+      for (const r of obj['required']) {
+        if (typeof r === 'string') mergedReq.add(r);
+      }
+    }
     if (Object.keys(mergedProps).length > 0) {
       base['type'] = 'object';
       base['properties'] = mergedProps;
-      if (mergedReq.size > 0) base['required'] = [...mergedReq];
+      const validReq = [...mergedReq].filter((r) => r in mergedProps);
+      if (validReq.length > 0) base['required'] = validReq;
+      else delete base['required'];
     }
     if (typeof obj['description'] === 'string') base['description'] = obj['description'];
+    if (!isRoot && base['type'] === 'object' && base['properties'] === undefined) {
+      return toFreeObjectStringSchema(base);
+    }
     return base;
   }
 
@@ -2176,7 +2313,7 @@ function sanitizeJsonSchemaForGemini(
     if (nonNull.length === 1) {
       out['type'] = nonNull[0];
     } else if (nonNull.length > 1) {
-      out['anyOf'] = nonNull.map((t) => ({ type: t }));
+      out['anyOf'] = nonNull.map((t) => ({ type: t === 'object' && !isRoot ? 'string' : t }));
     }
   }
 
@@ -2184,17 +2321,19 @@ function sanitizeJsonSchemaForGemini(
   if (typeof obj['title'] === 'string') out['title'] = obj['title'];
   if (typeof obj['nullable'] === 'boolean') out['nullable'] = obj['nullable'];
 
-  if (typeof obj['format'] === 'string' && GEMINI_ALLOWED_FORMATS.has(obj['format'])) {
-    out['format'] = obj['format'];
-  }
-
-  // 4. const / enum（Gemini enum 仅支持 string 值）
+  // 4. const / enum（Gemini Schema.enum 仅支持 STRING 类型，非 string 枚举统一归一为 string）
   if (obj['const'] !== undefined) {
     out['enum'] = [String(obj['const'])];
-    if (out['type'] === undefined) out['type'] = 'string';
+    out['type'] = 'string';
   } else if (Array.isArray(obj['enum']) && obj['enum'].length > 0) {
-    out['enum'] = obj['enum'].map((v) => String(v));
-    if (out['type'] === undefined) out['type'] = 'string';
+    const nonNullVals = obj['enum'].filter((v) => v !== null && v !== undefined);
+    if (nonNullVals.length < obj['enum'].length) {
+      out['nullable'] = true;
+    }
+    if (nonNullVals.length > 0) {
+      out['enum'] = nonNullVals.map((v) => String(v));
+      out['type'] = 'string';
+    }
   }
 
   // 5. anyOf / oneOf
@@ -2207,19 +2346,34 @@ function sanitizeJsonSchemaForGemini(
     const nonNullBranches: Record<string, unknown>[] = [];
     let hasNull = false;
     for (const branch of unionRaw) {
+      if (branch === false) continue;
       const bRec = asRecord(branch);
       if (bRec !== undefined && bRec['type'] === 'null') {
         hasNull = true;
         continue;
       }
-      nonNullBranches.push(sanitizeJsonSchemaForGemini(branch, defs, seen));
+      nonNullBranches.push(sanitizeJsonSchemaForGemini(branch, defs, seen, false, effectiveRoot));
     }
     if (hasNull) out['nullable'] = true;
     if (nonNullBranches.length === 1) {
       Object.assign(out, nonNullBranches[0]);
       if (hasNull) out['nullable'] = true;
     } else if (nonNullBranches.length > 1) {
-      out['anyOf'] = nonNullBranches;
+      if (isRoot) {
+        // Gemini 不接受 functionDeclarations.parameters 顶层为 anyOf：把各分支的 properties 合并到根 object
+        const mergedProps: Record<string, unknown> = {};
+        for (const branch of nonNullBranches) {
+          const bp = asRecord(branch['properties']);
+          if (bp !== undefined) Object.assign(mergedProps, bp);
+        }
+        out['type'] = 'object';
+        if (Object.keys(mergedProps).length > 0) {
+          out['properties'] = mergedProps;
+        }
+      } else {
+        delete out['type'];
+        out['anyOf'] = nonNullBranches;
+      }
     }
   }
 
@@ -2228,11 +2382,12 @@ function sanitizeJsonSchemaForGemini(
   if (propsRaw !== undefined) {
     const cleanProps: Record<string, unknown> = {};
     for (const [pk, pv] of Object.entries(propsRaw)) {
-      cleanProps[pk] = sanitizeJsonSchemaForGemini(pv, defs, seen);
+      if (pv === false) continue;
+      cleanProps[pk] = sanitizeJsonSchemaForGemini(pv, defs, seen, false, effectiveRoot);
     }
     if (Object.keys(cleanProps).length > 0) {
       out['properties'] = cleanProps;
-      if (out['type'] === undefined) out['type'] = 'object';
+      if (out['anyOf'] === undefined) out['type'] = 'object';
       if (Array.isArray(obj['required'])) {
         const validReq = obj['required'].filter(
           (r): r is string => typeof r === 'string' && r in cleanProps,
@@ -2242,27 +2397,144 @@ function sanitizeJsonSchemaForGemini(
     }
   }
 
-  // 7. items (for array)
-  if (obj['items'] !== undefined) {
+  // 7. items / prefixItems (for array)
+  if (obj['items'] !== undefined && obj['items'] !== false) {
     if (Array.isArray(obj['items'])) {
-      out['items'] = sanitizeJsonSchemaForGemini(obj['items'][0], defs, seen);
+      const firstItem = obj['items'].find((it) => it !== false);
+      out['items'] =
+        firstItem !== undefined
+          ? sanitizeJsonSchemaForGemini(firstItem, defs, seen, false, effectiveRoot)
+          : { type: 'string' };
     } else {
-      out['items'] = sanitizeJsonSchemaForGemini(obj['items'], defs, seen);
+      out['items'] = sanitizeJsonSchemaForGemini(obj['items'], defs, seen, false, effectiveRoot);
     }
-    if (out['type'] === undefined) out['type'] = 'array';
+    if (out['anyOf'] === undefined) out['type'] = 'array';
+  } else if (Array.isArray(obj['prefixItems']) && obj['prefixItems'].length > 0) {
+    const firstItem = obj['prefixItems'].find((it) => it !== false);
+    out['items'] =
+      firstItem !== undefined
+        ? sanitizeJsonSchemaForGemini(firstItem, defs, seen, false, effectiveRoot)
+        : { type: 'string' };
+    if (out['anyOf'] === undefined) out['type'] = 'array';
   } else if (out['type'] === 'array') {
     // Gemini 要求 array 类型必须带 items
     out['items'] = { type: 'string' };
   }
 
-  if (typeof obj['minItems'] === 'number') out['minItems'] = obj['minItems'];
-  if (typeof obj['maxItems'] === 'number') out['maxItems'] = obj['maxItems'];
-
-  // 兜底：既无 type 又无 anyOf 时补 string
-  if (out['type'] === undefined && out['anyOf'] === undefined) {
-    out['type'] = 'object';
+  if (out['type'] === 'array') {
+    if (typeof obj['minItems'] === 'number' && Number.isFinite(obj['minItems']) && obj['minItems'] >= 0) {
+      out['minItems'] = Math.trunc(obj['minItems']);
+    }
+    if (typeof obj['maxItems'] === 'number' && Number.isFinite(obj['maxItems']) && obj['maxItems'] >= 0) {
+      out['maxItems'] = Math.trunc(obj['maxItems']);
+    }
   }
+
+  if (typeof obj['format'] === 'string' && isCompatibleGeminiFormat(obj['format'], out['type'])) {
+    out['format'] = obj['format'];
+  }
+
+  // 兜底：既无 type 又无 anyOf 时，根节点补 object、子节点补 string
+  if (out['type'] === undefined && out['anyOf'] === undefined) {
+    out['type'] = isRoot ? 'object' : 'string';
+  }
+
+  // 嵌套空/自由对象降级为 JSON 字符串（避免 Gemini 400: properties should be non-empty for OBJECT type）
+  if (!isRoot && out['type'] === 'object' && out['properties'] === undefined) {
+    return toFreeObjectStringSchema(out);
+  }
+
   return out;
+}
+
+function toFreeObjectStringSchema(schema: Record<string, unknown>): Record<string, unknown> {
+  const existingDesc = typeof schema['description'] === 'string' ? schema['description'].trim() : '';
+  const description =
+    existingDesc === ''
+      ? GEMINI_FREE_OBJECT_HINT
+      : existingDesc.includes(GEMINI_FREE_OBJECT_HINT)
+        ? existingDesc
+        : `${existingDesc} (${GEMINI_FREE_OBJECT_HINT})`;
+  return {
+    type: 'string',
+    description,
+    ...(typeof schema['title'] === 'string' ? { title: schema['title'] } : {}),
+    ...(typeof schema['nullable'] === 'boolean' ? { nullable: schema['nullable'] } : {}),
+  };
+}
+
+const GEMINI_RPC_STATUS_BY_CODE: Record<string, string> = {
+  invalid_request: 'INVALID_ARGUMENT',
+  auth_failed: 'UNAUTHENTICATED',
+  permission_denied: 'PERMISSION_DENIED',
+  not_found: 'NOT_FOUND',
+  rate_limited: 'RESOURCE_EXHAUSTED',
+  upstream_timeout: 'DEADLINE_EXCEEDED',
+  provider_unavailable: 'UNAVAILABLE',
+  no_available_provider: 'UNAVAILABLE',
+  upstream_error: 'INTERNAL',
+  internal_error: 'INTERNAL',
+};
+
+function encodeGeminiErrorBody(res: CanonicalResponseEnvelope): Record<string, unknown> {
+  const canonicalError = asRecord(res.raw.nodes?.['error']);
+  const payload = res.payload as ChatResponsePayload | undefined;
+  const refusal = payload?.message?.parts?.find((p) => p.type === 'refusal');
+  const message =
+    asString(canonicalError?.['message']) ??
+    (refusal !== undefined && refusal.type === 'refusal' ? refusal.reason : undefined) ??
+    'upstream request failed';
+  const httpStatus =
+    typeof canonicalError?.['http_status'] === 'number' ? canonicalError['http_status'] : 500;
+  const canonicalCode = asString(canonicalError?.['code']);
+  const providerCode = asString(canonicalError?.['provider_code']);
+  const status =
+    providerCode ??
+    (canonicalCode !== undefined ? GEMINI_RPC_STATUS_BY_CODE[canonicalCode] : undefined) ??
+    (httpStatus === 400
+      ? 'INVALID_ARGUMENT'
+      : httpStatus === 401
+        ? 'UNAUTHENTICATED'
+        : httpStatus === 403
+          ? 'PERMISSION_DENIED'
+          : httpStatus === 404
+            ? 'NOT_FOUND'
+            : httpStatus === 429
+              ? 'RESOURCE_EXHAUSTED'
+              : 'INTERNAL');
+  return {
+    error: {
+      code: httpStatus,
+      message,
+      status,
+    },
+  };
+}
+
+function formatGeminiErrorDetails(details: unknown): string {
+  if (!Array.isArray(details)) return '';
+  const parts: string[] = [];
+  for (const item of details) {
+    const rec = asRecord(item);
+    if (rec === undefined) continue;
+    if (Array.isArray(rec['fieldViolations'])) {
+      for (const fv of rec['fieldViolations']) {
+        const fvRec = asRecord(fv);
+        if (fvRec === undefined) continue;
+        const field = asString(fvRec['field']) ?? '';
+        const desc = asString(fvRec['description']) ?? '';
+        if (field !== '' && desc !== '') parts.push(`${field}: ${desc}`);
+        else if (desc !== '') parts.push(desc);
+        else if (field !== '') parts.push(field);
+      }
+    } else {
+      const reason = asString(rec['reason']);
+      if (reason !== undefined && reason !== '') {
+        parts.push(reason);
+      }
+    }
+  }
+  return parts.join('; ');
 }
 
 // ===========================================================================
@@ -2285,7 +2557,7 @@ function parseStreamChunk(item: unknown): Record<string, unknown> | undefined {
   if (jsonText === '' || jsonText === '[DONE]') return undefined;
   try {
     const parsed: unknown = JSON.parse(jsonText);
-    return asRecord(parsed);
+    return Array.isArray(parsed) ? asRecord(parsed[0]) : asRecord(parsed);
   } catch {
     return undefined;
   }

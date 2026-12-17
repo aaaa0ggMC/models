@@ -244,20 +244,36 @@ export async function handleAgentChat(
     auth_exemption: { caller: 'agent-builtin' },
   };
 
-  const sink = stream
-    ? new StreamingAgentSink(res, deps.recorder)
-    : new CollectingSink();
   // 回合计时起点（96 §3.5）：注入 Clock 而不是 Date.now()——ir/clock.ts 的硬约束
   const clock = deps.clock;
   const startedAt = clock?.now();
+  let firstTokenAt: number | undefined;
+  const onFirstToken =
+    clock === undefined
+      ? undefined
+      : () => {
+          if (firstTokenAt === undefined) {
+            firstTokenAt = clock.now();
+          }
+        };
+  const sink = stream
+    ? new StreamingAgentSink(res, deps.recorder, onFirstToken)
+    : new CollectingSink();
   try {
     const outcome = await deps.runTurn(input, sink);
     const records = deps.recorder?.take(outcome.trace.request_id) ?? [];
     const secrets = records.flatMap((r) => (r.secret === undefined ? [] : [r.secret]));
+    const durationMs =
+      clock === undefined || startedAt === undefined
+        ? undefined
+        : Math.max(0, clock.now() - startedAt);
+    const ttftMs =
+      durationMs === undefined || firstTokenAt === undefined || startedAt === undefined
+        ? undefined
+        : Math.min(durationMs, Math.max(0, firstTokenAt - startedAt));
     const view = foldChat(sink.raw(), records, {
-      ...(clock === undefined || startedAt === undefined
-        ? {}
-        : { duration_ms: Math.max(0, clock.now() - startedAt) }),
+      ...(durationMs === undefined ? {} : { duration_ms: durationMs }),
+      ...(ttftMs === undefined ? {} : { ttft_ms: ttftMs }),
     });
 
     if (stream && sink instanceof StreamingAgentSink) {
@@ -279,6 +295,7 @@ export async function handleAgentChat(
         // 三个新字段全部可选：上游不给就不出现在响应里，旧客户端照旧工作
         ...(view.reasoning === undefined ? {} : { reasoning: view.reasoning }),
         ...(view.duration_ms === undefined ? {} : { duration_ms: view.duration_ms }),
+        ...(view.ttft_ms === undefined ? {} : { ttft_ms: view.ttft_ms }),
         ...(view.usage === undefined ? {} : { usage: view.usage }),
       };
       sendJson(res, view.error === undefined ? 200 : 502, payload);
@@ -442,6 +459,7 @@ class StreamingAgentSink extends BaseSink {
   constructor(
     private readonly res: ServerResponse,
     recorder?: ToolCallRecorder,
+    private readonly onFirstToken?: () => void,
   ) {
     super();
     if (recorder !== undefined) {
@@ -505,6 +523,7 @@ class StreamingAgentSink extends BaseSink {
           | undefined;
         const deltaReasoning = delta?.['reasoning_content'] ?? delta?.['reasoning'];
         if (typeof deltaReasoning === 'string' && deltaReasoning !== '') {
+          this.onFirstToken?.();
           this.ensureHead();
           this.res.write(
             `event: reasoning\ndata: ${JSON.stringify({ reasoning: deltaReasoning })}\n\n`,
@@ -512,6 +531,7 @@ class StreamingAgentSink extends BaseSink {
         }
         const content = delta?.['content'];
         if (typeof content === 'string' && content !== '') {
+          this.onFirstToken?.();
           this.ensureHead();
           this.emittedLiveText = true;
           this.res.write(`event: text\ndata: ${JSON.stringify({ text: content })}\n\n`);
@@ -532,6 +552,7 @@ class StreamingAgentSink extends BaseSink {
       tool_calls: AgentToolCallView[];
       reasoning?: string;
       duration_ms?: number;
+      ttft_ms?: number;
       usage?: AgentChatUsage;
     },
     secrets: AgentSecretDisclosure[],
@@ -558,6 +579,7 @@ class StreamingAgentSink extends BaseSink {
         secrets,
         ...(view.reasoning === undefined ? {} : { reasoning: view.reasoning }),
         ...(view.duration_ms === undefined ? {} : { duration_ms: view.duration_ms }),
+        ...(view.ttft_ms === undefined ? {} : { ttft_ms: view.ttft_ms }),
         ...(view.usage === undefined ? {} : { usage: view.usage }),
         ...(error === undefined ? {} : { error }),
       })}\n\n`,
@@ -586,13 +608,14 @@ class StreamingAgentSink extends BaseSink {
 export function foldChat(
   raw: string,
   records: readonly ToolCallRecord[],
-  extra?: { duration_ms?: number },
+  extra?: { duration_ms?: number; ttft_ms?: number },
 ): {
   reply: string;
   tool_calls: AgentToolCallView[];
   model: string;
   reasoning?: string;
   duration_ms?: number;
+  ttft_ms?: number;
   usage?: AgentChatUsage;
   error?: string;
 } {
@@ -603,6 +626,7 @@ export function foldChat(
       tool_calls: [],
       model: '',
       ...(extra?.duration_ms === undefined ? {} : { duration_ms: extra.duration_ms }),
+      ...(extra?.ttft_ms === undefined ? {} : { ttft_ms: extra.ttft_ms }),
       error: parsed.error,
     };
   }
@@ -624,6 +648,7 @@ export function foldChat(
       ? {}
       : { reasoning: parsed.reasoning }),
     ...(extra?.duration_ms === undefined ? {} : { duration_ms: extra.duration_ms }),
+    ...(extra?.ttft_ms === undefined ? {} : { ttft_ms: extra.ttft_ms }),
     ...(parsed?.usage === undefined ? {} : { usage: parsed.usage }),
   };
 }
@@ -792,6 +817,7 @@ export function writeAgentSse(
     tool_calls: AgentToolCallView[];
     reasoning?: string;
     duration_ms?: number;
+    ttft_ms?: number;
     usage?: AgentChatUsage;
   },
   secrets: AgentSecretDisclosure[],
@@ -819,6 +845,7 @@ export function writeAgentSse(
       secrets,
       ...(view.reasoning === undefined ? {} : { reasoning: view.reasoning }),
       ...(view.duration_ms === undefined ? {} : { duration_ms: view.duration_ms }),
+      ...(view.ttft_ms === undefined ? {} : { ttft_ms: view.ttft_ms }),
       ...(view.usage === undefined ? {} : { usage: view.usage }),
       ...(error === undefined ? {} : { error }),
     })}\n\n`,

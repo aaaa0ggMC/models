@@ -16,7 +16,7 @@
 
 import type { PipelineDeps, PipelineState, Stage } from '../types.js';
 import type { CanonicalStreamEvent, FrameData, StreamFrame } from '../../../ir/index.js';
-import { AG_FRAME_EVENT_NAME, emptyUsage } from '../../../ir/index.js';
+import { AG_FRAME_EVENT_NAME, createCanonicalError, emptyUsage } from '../../../ir/index.js';
 
 export class S8ClientEncode implements Stage {
   readonly id = 'S8';
@@ -44,14 +44,31 @@ export class S8ClientEncode implements Stage {
         const sniffer = state.sniffer;
         const upstreamChunks = state.upstream?.chunks;
         if (upstreamChunks !== undefined) {
-          for await (const chunk of upstreamChunks) {
-            if (deps.sink.closed) {
-              // 客户端断开：立刻停止读上游（25 §6 第 3 条止损）
-              break;
+          try {
+            for await (const chunk of upstreamChunks) {
+              if (deps.sink.closed) {
+                // 客户端断开：立刻停止读上游（25 §6 第 3 条止损）
+                break;
+              }
+              const text = chunk.toString('utf8');
+              deps.sink.write(text);
+              sniffer?.push(text);
             }
-            const text = chunk.toString('utf8');
-            deps.sink.write(text);
-            sniffer?.push(text);
+          } catch (err) {
+            if (ctx.abort_signal?.aborted || deps.sink.closed) {
+              throw createCanonicalError(
+                'upstream_error',
+                '客户端已断开连接，中止上游流',
+                ctx.request_id,
+                { http_status: 499, retryable: false },
+              );
+            }
+            const message = err instanceof Error ? err.message : String(err);
+            throw createCanonicalError('upstream_error', `上游流读取中断: ${message}`, ctx.request_id, {
+              http_status: 502,
+              retryable: true,
+              origin: 'upstream',
+            });
           }
         }
         if (sniffer !== undefined) {
@@ -65,16 +82,25 @@ export class S8ClientEncode implements Stage {
         return;
       }
 
-      // 慢路径：把 CanonicalStreamEvent 编码成客户端格式的 SSE 事件序列（实时边收边转边发）
+      // 慢路径：把 CanonicalStreamEvent 编码成客户端格式的 SSE 事件序列（实时边收边转边发）。
+      // 必须把整条事件流作为**单次** encodeStream 调用传入，不能逐事件单帧调用：
+      // 否则 adaptor 的流内状态（OpenAI 的 openTools / finishEmitted、Anthropic 的
+      // currentIndex、Responses 的 itemIds）会在每帧重置，导致 part.end 误判"从未发过分片"
+      // 而把完整 tool_calls.arguments 重复再发一遍（拼出 `{...}{...}` 畸形 JSON）。
       if (state.canonical_stream !== undefined) {
         let count = 0;
-        for await (const ev of state.canonical_stream) {
-          if (deps.sink.closed) break;
-          count += 1;
-          const frames = clientAdaptor.encodeStream(singleFrameStream(ev, ctx.request_id), ctx);
-          for await (const wire of frames) {
-            deps.sink.write(serializeWireEvent(wire));
+        const canonicalStream = state.canonical_stream;
+        async function* toFrames(): AsyncIterable<StreamFrame> {
+          for await (const ev of canonicalStream) {
+            if (deps.sink.closed) break;
+            const seq = count;
+            count += 1;
+            yield eventToFrame(ev, ctx.request_id, seq);
           }
+        }
+        for await (const wire of clientAdaptor.encodeStream(toFrames(), ctx)) {
+          if (deps.sink.closed) break;
+          deps.sink.write(serializeWireEvent(wire));
         }
         ctx.recordStage(this.id, deps.clock.now() - started, `slow:events=${count}`);
         deps.metrics.increment('pipeline.stage', 1, { stage: this.id, mode: 'slow' });
@@ -82,11 +108,15 @@ export class S8ClientEncode implements Stage {
       }
 
       const events = state.stream_events ?? [];
-      for (const ev of events) {
-        const frames = clientAdaptor.encodeStream(singleFrameStream(ev, ctx.request_id), ctx);
-        for await (const wire of frames) {
-          deps.sink.write(serializeWireEvent(wire));
+      async function* toBatchFrames(): AsyncIterable<StreamFrame> {
+        for (let i = 0; i < events.length; i += 1) {
+          if (deps.sink.closed) break;
+          yield eventToFrame(events[i]!, ctx.request_id, i);
         }
+      }
+      for await (const wire of clientAdaptor.encodeStream(toBatchFrames(), ctx)) {
+        if (deps.sink.closed) break;
+        deps.sink.write(serializeWireEvent(wire));
       }
       ctx.recordStage(this.id, deps.clock.now() - started, `slow:events=${events.length}`);
       deps.metrics.increment('pipeline.stage', 1, { stage: this.id, mode: 'slow' });
@@ -132,11 +162,8 @@ export class S8ClientEncode implements Stage {
   }
 }
 
-export async function* singleFrameStream(
-  ev: CanonicalStreamEvent,
-  requestId: string,
-): AsyncIterable<StreamFrame> {
-  yield {
+export function eventToFrame(ev: CanonicalStreamEvent, requestId: string, seq: number): StreamFrame {
+  return {
     event:
       ev.type === 'part.begin' || ev.type === 'part.delta' || ev.type === 'part.end'
         ? 'delta'
@@ -147,12 +174,19 @@ export async function* singleFrameStream(
             : ev.type === 'usage'
               ? 'usage'
               : 'start',
-    seq: 0,
+    seq,
     request_id: requestId,
     kind: 'chat',
     data: eventToFrameData(ev),
     ts: Date.now(),
   };
+}
+
+export async function* singleFrameStream(
+  ev: CanonicalStreamEvent,
+  requestId: string,
+): AsyncIterable<StreamFrame> {
+  yield eventToFrame(ev, requestId, 0);
 }
 
 /**

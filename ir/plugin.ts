@@ -167,7 +167,7 @@ export interface Metrics {
 
 export interface KVNamespace {
   get(key: string): Promise<unknown>;
-  set(key: string, value: unknown): Promise<void>;
+  set(key: string, value: unknown, ttlMs?: number): Promise<void>;
   delete(key: string): Promise<void>;
 }
 

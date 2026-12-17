@@ -2039,7 +2039,7 @@ export class AnthropicMessagesCodec implements Adaptor {
               seq: nextSeq(),
               request_id: ctx.request_id,
               kind: 'chat',
-              data: { kind: 'chat', text },
+              data: { kind: 'chat', index, text },
               ts: this.clock.now(),
             };
           } else if (deltaType === 'input_json_delta') {
@@ -2050,7 +2050,7 @@ export class AnthropicMessagesCodec implements Adaptor {
               seq: nextSeq(),
               request_id: ctx.request_id,
               kind: 'chat',
-              data: { kind: 'chat', tool_input_json: partial },
+              data: { kind: 'chat', index, tool_input_json: partial },
               ts: this.clock.now(),
             };
           } else if (deltaType === 'thinking_delta') {
@@ -2061,7 +2061,7 @@ export class AnthropicMessagesCodec implements Adaptor {
               seq: nextSeq(),
               request_id: ctx.request_id,
               kind: 'chat',
-              data: { kind: 'chat', thinking },
+              data: { kind: 'chat', index, thinking },
               ts: this.clock.now(),
             };
           } else if (deltaType === 'signature_delta') {

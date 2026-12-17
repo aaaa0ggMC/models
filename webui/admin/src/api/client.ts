@@ -456,6 +456,10 @@ export const adminApi = {
     return requestJson(`virtual-keys/${encodeURIComponent(id)}`, { method: 'DELETE' });
   },
 
+  purgeDebugVirtualKeys(): Promise<{ ok: boolean; deleted: number; key_ids: string[] }> {
+    return requestJson('virtual-keys/purge-debug', { method: 'POST' });
+  },
+
   updateVirtualKey(
     id: string,
     body: VirtualKeyUpdateRequest,
@@ -661,6 +665,9 @@ export const adminApi = {
               ...(resolvedReasoning !== '' ? { reasoning: resolvedReasoning } : {}),
               ...(typeof payload['duration_ms'] === 'number'
                 ? { duration_ms: payload['duration_ms'] }
+                : {}),
+              ...(typeof payload['ttft_ms'] === 'number'
+                ? { ttft_ms: payload['ttft_ms'] }
                 : {}),
               ...(payload['usage'] && typeof payload['usage'] === 'object'
                 ? { usage: payload['usage'] as AgentChatResponse['usage'] }

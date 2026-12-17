@@ -266,6 +266,16 @@ export interface ProviderProfile {
    */
   endpointPath?(accessPath: string): string | undefined;
   /**
+   * 该 access path 是否要求上游必须以流式（SSE）返回（如 ChatGPT Codex 端点强制 `stream: true`）。
+   * 当客户端请求 `stream: false` 时，S5 仍按流式发给上游，S6 把上游 SSE 聚合成非流式响应。
+   */
+  requiresUpstreamStream?(accessPath: string): boolean;
+  /**
+   * 对 S4 编码后的上游请求体做 provider 专有修正（如 ChatGPT Codex 强制 `store: false`、
+   * `stream: true` 并移除不支持的 `temperature` / `top_p` / `stream_options`）。
+   */
+  mutateEncodedBody?(body: Record<string, unknown>, accessPath: string): void;
+  /**
    * usage 归一：从**上游原始 usage 对象**导出 token 计量。
    *
    * 入参是 dialect codec 逐字段保留进 `CanonicalUsage.raw` 的那份原文

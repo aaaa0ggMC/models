@@ -75,6 +75,8 @@ export interface AuthRequest {
   query: Record<string, string>;
   /** 端点路径（Gemini 的 model-in-path 场景用）。 */
   path: string;
+  /** 客户端来源 IP（用于虚拟 key 的 allowed_ips 白名单校验）。 */
+  client_ip?: string;
   /** 原始请求体（只在 key 带模型限制时才解析）。 */
   raw_body: Buffer;
   /**
@@ -358,6 +360,7 @@ export class S0Ingress implements Stage {
       headers: input.headers,
       query: input.query,
       path: input.path,
+      ...(input.client_ip === undefined ? {} : { client_ip: input.client_ip }),
       raw_body: input.raw_body,
       ...(input.auth_material === undefined ? {} : { auth_material: input.auth_material }),
       ...(input.auth_exemption === undefined ? {} : { auth_exemption: input.auth_exemption }),

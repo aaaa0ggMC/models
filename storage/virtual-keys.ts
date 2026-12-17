@@ -86,6 +86,10 @@ export interface VirtualKeyRecord {
   disabled_plugins?: string[];
   /** 允许的模态白名单（空/未给 = 全部）。 */
   allowed_modalities?: string[];
+  /** 是否为调试用 key（管理面高亮标注，支持一键批量清理）。 */
+  is_debug?: boolean;
+  /** 允许的来源 IP / CIDR 白名单（空/未给 = 不限；如 ["127.0.0.1", "::1", "10.0.0.0/8"]）。 */
+  allowed_ips?: string[];
   /** 速率限制（v1 只透传，执行点在 P0-5）。 */
   rate_limit?: { rpm?: number; tpm?: number };
   /** 预算上限（微美元）；执行点在 P0-3。 */
@@ -113,6 +117,8 @@ export interface VirtualKeyCreateInput {
   allowed_plugins?: string[];
   disabled_plugins?: string[];
   allowed_modalities?: string[];
+  is_debug?: boolean;
+  allowed_ips?: string[];
   rate_limit?: { rpm?: number; tpm?: number };
   budget_micros?: number;
   team_id?: string;
@@ -146,6 +152,8 @@ export interface ResolvedVirtualKey {
   allowed_plugins?: string[];
   disabled_plugins?: string[];
   allowed_modalities?: string[];
+  is_debug?: boolean;
+  allowed_ips?: string[];
 }
 
 export interface VirtualKeyUpdateInput {
@@ -159,6 +167,8 @@ export interface VirtualKeyUpdateInput {
   allowed_plugins?: string[];
   disabled_plugins?: string[];
   allowed_modalities?: string[];
+  is_debug?: boolean;
+  allowed_ips?: string[];
   rate_limit?: { rpm?: number; tpm?: number } | null;
   budget_micros?: number | null;
   team_id?: string | null;
@@ -267,6 +277,10 @@ export class DefaultVirtualKeyStore implements VirtualKeyStore {
       ...(input.allowed_modalities === undefined
         ? {}
         : { allowed_modalities: [...input.allowed_modalities] }),
+      ...(input.is_debug === undefined ? {} : { is_debug: input.is_debug }),
+      ...(input.allowed_ips === undefined || input.allowed_ips.length === 0
+        ? {}
+        : { allowed_ips: [...input.allowed_ips] }),
       ...(input.rate_limit === undefined ? {} : { rate_limit: { ...input.rate_limit } }),
       ...(input.budget_micros === undefined ? {} : { budget_micros: input.budget_micros }),
       ...(input.team_id === undefined ? {} : { team_id: input.team_id }),
@@ -345,6 +359,14 @@ export class DefaultVirtualKeyStore implements VirtualKeyStore {
       if (patch.allowed_modalities.length === 0) delete next.allowed_modalities;
       else next.allowed_modalities = [...patch.allowed_modalities];
     }
+    if (patch.is_debug !== undefined) {
+      if (patch.is_debug) next.is_debug = true;
+      else delete next.is_debug;
+    }
+    if (patch.allowed_ips !== undefined) {
+      if (patch.allowed_ips.length === 0) delete next.allowed_ips;
+      else next.allowed_ips = [...patch.allowed_ips];
+    }
     if (patch.rate_limit === null) delete next.rate_limit;
     else if (patch.rate_limit !== undefined) next.rate_limit = { ...patch.rate_limit };
     if (patch.budget_micros === null) delete next.budget_micros;
@@ -418,6 +440,8 @@ export class DefaultVirtualKeyStore implements VirtualKeyStore {
         ...(rec.allowed_modalities === undefined
           ? {}
           : { allowed_modalities: rec.allowed_modalities }),
+        ...(rec.is_debug === undefined ? {} : { is_debug: rec.is_debug }),
+        ...(rec.allowed_ips === undefined ? {} : { allowed_ips: rec.allowed_ips }),
       },
     };
   }

@@ -37,9 +37,16 @@ export interface ModelsEndpointResult {
   body: unknown;
 }
 
+/** 呼叫方 Virtual Key 的可见性范围（缺省/空数组 = 不限）。 */
+export interface ModelAccessScope {
+  allowed_providers?: readonly string[];
+  allowed_models?: readonly string[];
+  allowed_modalities?: readonly string[];
+}
+
 export interface ModelsEndpoints {
-  listModels(query: URLSearchParams): Promise<ModelsEndpointResult>;
-  getModel(id: string): Promise<ModelsEndpointResult>;
+  listModels(query: URLSearchParams, scope?: ModelAccessScope): Promise<ModelsEndpointResult>;
+  getModel(id: string, scope?: ModelAccessScope): Promise<ModelsEndpointResult>;
   adminModelsSync(request: {
     method: 'GET' | 'POST';
     authorization?: string;
@@ -104,12 +111,81 @@ function projectModelItemForClient(
   };
 }
 
+function matchesModelPattern(candidate: string, pattern: string): boolean {
+  if (pattern === '*' || pattern === candidate) return true;
+  if (pattern.endsWith('*')) {
+    return candidate.startsWith(pattern.slice(0, -1));
+  }
+  return false;
+}
+
+function isModelVisibleToScope(
+  item: Record<string, unknown>,
+  scope: ModelAccessScope | undefined,
+): boolean {
+  if (scope === undefined) return true;
+
+  // 1. provider 白名单
+  const allowedProviders = scope.allowed_providers;
+  if (allowedProviders !== undefined && allowedProviders.length > 0) {
+    const allowedSet = new Set(allowedProviders);
+    const provider = typeof item['provider'] === 'string' ? item['provider'] : undefined;
+    const targetProviders = Array.isArray(item['target_providers'])
+      ? item['target_providers'].filter((v): v is string => typeof v === 'string')
+      : [];
+    if (provider === 'router') {
+      // 路由图模型：至少有一个目标渠道在允许列表中才可见
+      if (targetProviders.length === 0 || !targetProviders.some((p) => allowedSet.has(p))) {
+        return false;
+      }
+    } else if (provider === undefined || !allowedSet.has(provider)) {
+      return false;
+    }
+  }
+
+  // 2. model 白名单（匹配原始 id 或任意 namespaced_id / alias）
+  const allowedModels = scope.allowed_models;
+  if (allowedModels !== undefined && allowedModels.length > 0) {
+    const candidates: string[] = [];
+    if (typeof item['id'] === 'string') candidates.push(item['id']);
+    if (Array.isArray(item['namespaced_ids'])) {
+      for (const ns of item['namespaced_ids']) {
+        if (typeof ns === 'string' && ns !== '') candidates.push(ns);
+      }
+    }
+    if (Array.isArray(item['aliases'])) {
+      for (const al of item['aliases']) {
+        if (typeof al === 'string' && al !== '') candidates.push(al);
+      }
+    }
+    const hit = candidates.some((c) => allowedModels.some((pat) => matchesModelPattern(c, pat)));
+    if (!hit) return false;
+  }
+
+  // 3. modality 白名单
+  const allowedModalities = scope.allowed_modalities;
+  if (allowedModalities !== undefined && allowedModalities.length > 0) {
+    const allowedModSet = new Set(allowedModalities);
+    const mods = Array.isArray(item['modalities'])
+      ? item['modalities'].filter((v): v is string => typeof v === 'string')
+      : [];
+    if (mods.length > 0 && !mods.some((m) => allowedModSet.has(m))) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 export function createModelsEndpoints(options: ModelsEndpointOptions): ModelsEndpoints {
   const { catalog, sync, adminToken, extendedMetadata } = options;
   const isExtended = () => (extendedMetadata ? extendedMetadata() : true);
 
   return {
-    async listModels(query: URLSearchParams): Promise<ModelsEndpointResult> {
+    async listModels(
+      query: URLSearchParams,
+      scope?: ModelAccessScope,
+    ): Promise<ModelsEndpointResult> {
       let parsed;
       try {
         parsed = parseModelQuery(query);
@@ -120,13 +196,29 @@ export function createModelsEndpoints(options: ModelsEndpointOptions): ModelsEnd
         throw err;
       }
       try {
-        const response = await catalog.list(parsed);
+        let predicateCalled = false;
+        const scopePredicate =
+          scope === undefined
+            ? undefined
+            : (r: unknown) => {
+                predicateCalled = true;
+                return isModelVisibleToScope(r as Record<string, unknown>, scope);
+              };
+        const response = await catalog.list(parsed, scopePredicate);
         const ext = isExtended();
+        const visible = predicateCalled
+          ? response.data
+          : response.data.filter((m) =>
+              isModelVisibleToScope(m as unknown as Record<string, unknown>, scope),
+            );
+        const total =
+          visible.length !== response.data.length ? visible.length : response.total;
         return {
           status: 200,
           body: {
             ...response,
-            data: response.data.map((m) =>
+            ...(total === undefined ? {} : { total }),
+            data: visible.map((m) =>
               projectModelItemForClient(m as unknown as Record<string, unknown>, ext),
             ),
           },
@@ -137,7 +229,7 @@ export function createModelsEndpoints(options: ModelsEndpointOptions): ModelsEnd
       }
     },
 
-    async getModel(id: string): Promise<ModelsEndpointResult> {
+    async getModel(id: string, scope?: ModelAccessScope): Promise<ModelsEndpointResult> {
       const decoded = decodeURIComponent(id);
       if (decoded === '') {
         return { status: 400, body: errorBody('模型 id 不能为空', 'invalid_request_error') };
@@ -152,7 +244,10 @@ export function createModelsEndpoints(options: ModelsEndpointOptions): ModelsEnd
           record = await catalog.get(hit.id);
         }
       }
-      if (record === undefined) {
+      if (
+        record === undefined ||
+        !isModelVisibleToScope(record as unknown as Record<string, unknown>, scope)
+      ) {
         return {
           status: 404,
           body: errorBody(`模型不存在: ${decoded}`, 'invalid_request_error', 'model_not_found'),

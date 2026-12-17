@@ -111,6 +111,7 @@ export interface RouteGraphAbilities {
   reasoning?: boolean;
   structured_output?: boolean;
   attachment?: boolean;
+  effort?: { levels: string[]; default?: string };
   input_modalities?: Array<'text' | 'image' | 'audio' | 'video' | 'pdf'>;
   output_modalities?: Array<'text' | 'image' | 'audio' | 'video'>;
   context_window?: number;
