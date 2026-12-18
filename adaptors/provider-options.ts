@@ -108,9 +108,11 @@ export function applyClientProviderOptions(
   }
 }
 
-/** 由 `applyClientProviderOptions` 消费的网关扩展键，同格式回写 `raw.unmapped` 时不可透传给上游。 */
+/** 由网关内部消费的扩展键，同格式回写 `raw.unmapped` 时不可透传给上游（否则严格校验的上游会 400）。 */
 const CONSUMED_PROVIDER_OPTION_KEYS = new Set([
   'ag_provider_options',
+  'ag_agentic_loop',
+  'ag_max_turns',
   'safety_settings',
   'safetySettings',
 ]);

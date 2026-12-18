@@ -214,4 +214,35 @@ describe('跨格式厂商专有参数（ag_provider_options / safety_settings）
     expect(gemBody['labels']).toEqual({ env: 'test' });
     expect(gemBody['ag_provider_options']).toBeUndefined();
   });
+
+  it('编码到上游时剔除网关控制键 ag_agentic_loop / ag_max_turns，防止严格上游返回 400', () => {
+    const oaiCtx = makeCtx('openai.chat');
+    const oaiCanonical = openaiChat.decode(
+      {
+        model: 'subq-savant-1.4-free',
+        messages: [{ role: 'user', content: 'haha' }],
+        ag_agentic_loop: true,
+        ag_max_turns: 8,
+      },
+      oaiCtx,
+    );
+    expect(oaiCanonical.gateway).toEqual({ agentic_loop: true, max_turns: 8 });
+    const chatBody = openaiChat.encode(oaiCanonical, oaiCtx).body as Record<string, unknown>;
+    expect(chatBody['ag_agentic_loop']).toBeUndefined();
+    expect(chatBody['ag_max_turns']).toBeUndefined();
+
+    const respCtx = makeCtx('openai.responses');
+    const respCanonical = openaiResponses.decode(
+      {
+        model: 'subq-savant-1.4-free',
+        input: 'haha',
+        ag_agentic_loop: true,
+        ag_max_turns: 8,
+      },
+      respCtx,
+    );
+    const respBody = openaiResponses.encode(respCanonical, respCtx).body as Record<string, unknown>;
+    expect(respBody['ag_agentic_loop']).toBeUndefined();
+    expect(respBody['ag_max_turns']).toBeUndefined();
+  });
 });
