@@ -221,6 +221,34 @@ describe('OAuth 凭据与解析器', () => {
     expect(body['temperature']).toBeUndefined();
     expect(body['top_p']).toBeUndefined();
     expect(body['stream_options']).toBeUndefined();
+    expect(typeof body['prompt_cache_key']).toBe('string');
+
+    // 同会话多轮（追加历史消息）应产生完全一致的 prompt_cache_key，不同会话不同，显式传入不覆盖
+    const turn2: Record<string, unknown> = {
+      model: 'gpt-6-luna',
+      input: [
+        { role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+        { role: 'assistant', content: [{ type: 'output_text', text: 'hi' }] },
+        { role: 'user', content: [{ type: 'input_text', text: 'next turn' }] },
+      ],
+    };
+    profile.mutateEncodedBody?.(turn2, 'openai-codex.openai-responses');
+    expect(turn2['prompt_cache_key']).toBe(body['prompt_cache_key']);
+
+    const otherSession: Record<string, unknown> = {
+      model: 'gpt-6-luna',
+      input: [{ role: 'user', content: [{ type: 'input_text', text: 'another session' }] }],
+    };
+    profile.mutateEncodedBody?.(otherSession, 'openai-codex.openai-responses');
+    expect(otherSession['prompt_cache_key']).not.toBe(body['prompt_cache_key']);
+
+    const explicit: Record<string, unknown> = {
+      model: 'gpt-6-luna',
+      input: 'hello',
+      prompt_cache_key: 'client-session-123',
+    };
+    profile.mutateEncodedBody?.(explicit, 'openai-codex.openai-responses');
+    expect(explicit['prompt_cache_key']).toBe('client-session-123');
   });
 
   it('aggregateStreamEventsToResponse 将上游流式事件聚合成非流式 CanonicalResponseEnvelope', async () => {

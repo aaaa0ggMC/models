@@ -5,6 +5,7 @@
  * （不同于标准 OpenAI 的 `/v1/responses`）。
  */
 
+import { createHash } from 'node:crypto';
 import type { ProviderProfile, ProviderRoutingOptionSpec } from '../../di/ports.js';
 
 export const OPENAI_CODEX_ACCESS_PATH = 'openai-codex.openai-responses';
@@ -111,9 +112,34 @@ export function createOpenAICodexProfile(): ProviderProfile {
       delete body['temperature'];
       delete body['top_p'];
       delete body['stream_options'];
+      // ChatGPT Codex /backend-api/codex/responses 多副本集群依赖 prompt_cache_key 做 KV-cache 亲和路由。
+      // 未显式携带时按「模型 + instructions + 首条输入项」哈希生成稳定会话键，使同一会话的多轮请求稳定命中同一副本。
+      if (typeof body['prompt_cache_key'] !== 'string' || body['prompt_cache_key'].trim() === '') {
+        const stableKey = deriveStableCodexCacheKey(body);
+        if (stableKey !== undefined) {
+          body['prompt_cache_key'] = stableKey;
+        }
+      }
     },
     routingNodeOptions(): readonly ProviderRoutingOptionSpec[] {
       return OPENAI_CODEX_ROUTING_OPTIONS;
     },
   };
+}
+
+function deriveStableCodexCacheKey(body: Record<string, unknown>): string | undefined {
+  const model = typeof body['model'] === 'string' ? body['model'] : '';
+  const instructions = typeof body['instructions'] === 'string' ? body['instructions'] : '';
+  const firstInput =
+    Array.isArray(body['input']) && body['input'].length > 0 ? body['input'][0] : undefined;
+  if (instructions === '' && firstInput === undefined) return undefined;
+  const h = createHash('sha256');
+  h.update(model);
+  h.update('\0');
+  h.update(instructions);
+  h.update('\0');
+  if (firstInput !== undefined) {
+    h.update(JSON.stringify(firstInput));
+  }
+  return `ag_codex_${h.digest('hex').slice(0, 32)}`;
 }
