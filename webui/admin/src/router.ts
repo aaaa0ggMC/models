@@ -10,6 +10,7 @@ export type RouteId =
   | 'catalog'
   | 'routing'
   | 'usage'
+  | 'logs'
   | 'plugins'
   | 'settings'
   | 'system'
@@ -77,6 +78,7 @@ export const NAV_TREE: readonly NavNode[] = [
       { id: 'catalog', label: '模型目录' },
       { id: 'routing', label: '路由引擎' },
       { id: 'usage', label: '用量看板' },
+      { id: 'logs', label: '请求日志' },
     ],
   },
   {
@@ -102,6 +104,7 @@ export const VALID_ROUTES = new Set<RouteId>([
   'catalog',
   'routing',
   'usage',
+  'logs',
   'plugins',
   'settings',
   'system',

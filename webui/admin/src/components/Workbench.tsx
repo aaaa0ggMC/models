@@ -11,6 +11,7 @@ const paths: Record<RouteId, string> = {
   aliases: 'M3 6h4q3 0 5 6t5 6h4m-3-3 3 3-3 3M3 18h4l2-2m6-9 2-1h4l-3-3m3 3-3 3',
   catalog: 'M12 2 2 7l10 5 10-5zM2 12l10 5 10-5M2 17l10 5 10-5',
   routing: 'M3 10h4v4H3zM17 3h4v4h-4zM17 17h4v4h-4zM7 12h5V5h5m-5 7v7h5',
+  logs: 'M5 3h14v18H5zM8 8h8M8 12h8M8 16h5',
   usage: 'M3 3v18h18M8 16v-5m5 5V5m5 11V8',
   plugins: 'M8 3v5m8-5v5M5 8h14v3a7 7 0 0 1-14 0zM12 18v4',
   settings: 'M3 7h4m4 0h10M3 17h10m4 0h4M7 5h4v4H7zM13 15h4v4h-4z',

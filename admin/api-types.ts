@@ -741,6 +741,23 @@ export interface UsageSummary {
   }>;
 }
 
+export type UsageRecordListItemDto = UsageDashboardResponse['recent'][number] & {
+  client_format?: string;
+  provider_format?: string;
+  cache_read_tokens: number;
+  total_ms?: number;
+  key_id?: string;
+  as_api_total: number;
+};
+
+export interface UsageRecordsResponse {
+  items: UsageRecordListItemDto[];
+  total: number;
+  providers: string[];
+  limit: number;
+  offset: number;
+}
+
 export interface UsageCostDetailDto {
   input: number;
   output: number;

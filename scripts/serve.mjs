@@ -162,6 +162,7 @@ const gateway = createGateway({
   adminStaticRoot: path.join(DIST, 'webui', 'admin'),
   adminAccessToken: ADMIN_TOKEN,
   usageSource: {
+    querySummary: (query) => usageSink.querySummary(query),
     getById: (id) => usageSink.getByRequestId(id),
     list: (fromTs, toTs) =>
       usageSink

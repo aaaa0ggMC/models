@@ -45,6 +45,7 @@ import type {
   UpstreamModelDto,
   UsageDashboardResponse,
   UsageRecordDetailDto,
+  UsageRecordsResponse,
   UsageTimeseriesResponse,
   VirtualKeyCreateRequest,
   VirtualKeyDto,
@@ -416,6 +417,17 @@ export const adminApi = {
   },
 
   // ---- 用量与余额 ----
+  listUsageRecords(params: {
+    limit?: number; offset?: number; from_ts?: number; to_ts?: number;
+    provider?: string; model?: string; status?: string; q?: string;
+  }, signal?: AbortSignal): Promise<UsageRecordsResponse> {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== undefined && value !== '') query.set(key, String(value));
+    }
+    return requestJson(`usage/records?${query}`, { signal });
+  },
+
   getUsageRecordDetail(requestId: string, signal?: AbortSignal): Promise<UsageRecordDetailDto> {
     return requestJson(`usage/records/${encodeURIComponent(requestId)}`, { signal });
   },

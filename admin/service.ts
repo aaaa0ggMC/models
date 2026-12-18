@@ -19,6 +19,7 @@
 
 import type { EncryptedRecordStore, MaskedSecret } from '../storage/record-store.js';
 import type { PricingService } from '../metering/pricing.js';
+import { pagination, querySortedSummaries, type UsageSummaryQuery } from '../metering/summary-query.js';
 import { describeSecret } from '../storage/record-store.js';
 import type { CapabilityRegistry } from '../credentials/capability-registry.js';
 import type { CapabilityEntry, CanonicalRequestEnvelope, ChatPayload } from '../ir/index.js';
@@ -80,6 +81,7 @@ import type {
   UsageDashboardResponse,
   UsageCostDetailDto,
   UsageRecordDetailDto,
+  UsageRecordsResponse,
   UsageTimeseriesBucket,
   UsageTimeseriesResponse,
   VirtualKeyCreateRequest,
@@ -163,6 +165,11 @@ export interface UsageUnitsView {
 
 /** usage 记录源（metering 的内存 sink；只读）。 */
 export interface UsageRecordSource {
+  querySummary?(query: UsageSummaryQuery): {
+    items: DetailRecord[];
+    total: number;
+    providers: string[];
+  };
   getById?(requestId: string): import('../metering/usage-record.js').UsageRecord | undefined;
   /**
    * 读一段区间内的记录。
@@ -2445,6 +2452,33 @@ export class AdminService {
   }
 
   // ---- 用量 / 对账看板 ----
+
+  listUsageRecords(query: UsageSummaryQuery): UsageRecordsResponse {
+    const source = this.deps.usageSource;
+    const bounds = pagination(query);
+    const result = source?.querySummary
+      ? source.querySummary({ ...query, ...bounds })
+      : querySortedSummaries(
+          (source?.list(query.from_ts ?? 0, query.to_ts ?? Number.MAX_SAFE_INTEGER) ?? [])
+            .slice().sort((a, b) => a.ts - b.ts), query);
+    const items = result.items.map((r: DetailRecord) => {
+      const { cashUsd, asApiUsd } = resolveRecordCostUsd(r, this.deps.pricingService);
+      const tokens = r.usage.units.tokens;
+      return {
+        request_id: r.request_id, ts: r.ts, provider: r.provider, model: r.model,
+        status: r.status, finish_reason: r.finish_reason, fast_path: r.fast_path,
+        ...(r.model_alias === undefined ? {} : { model_alias: r.model_alias }),
+        ...(r.client_format === undefined ? {} : { client_format: r.client_format }),
+        ...(r.provider_format === undefined ? {} : { provider_format: r.provider_format }),
+        ...(r.auth?.key_id === undefined ? {} : { key_id: r.auth.key_id }),
+        ...(r.total_ms === undefined ? {} : { total_ms: r.total_ms }),
+        input_tokens: tokens?.input_tokens ?? 0, output_tokens: tokens?.output_tokens ?? 0,
+        cache_read_tokens: tokens?.cache_read_tokens ?? 0,
+        cash_total: cashUsd, as_api_total: asApiUsd,
+      };
+    });
+    return { items, ...bounds, total: result.total, providers: result.providers };
+  }
 
   usageRecordDetail(requestId: string) {
     const source = this.deps.usageSource;

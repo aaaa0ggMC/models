@@ -15,6 +15,7 @@ import { ProviderBalancesPage } from './pages/ProviderBalances.js';
 import { RoutingEnginePage } from './pages/RoutingEngine.js';
 import { SettingsPage } from './pages/Settings.js';
 import { SystemPage } from './pages/System.js';
+import { RequestLogsPage } from './pages/RequestLogs.js';
 import { UsagePage } from './pages/Usage.js';
 import { VirtualKeysPage } from './pages/VirtualKeys.js';
 import { buildHref, NAV_TREE, useRouter } from './router.js';
@@ -283,6 +284,7 @@ export function App(): React.JSX.Element {
             {route === 'catalog' && <ModelCatalogPage query={query} />}
             {route === 'routing' && <RoutingEnginePage />}
             {route === 'usage' && <UsagePage query={query} />}
+            {route === 'logs' && <RequestLogsPage query={query} />}
             {route === 'plugins' && <PluginsPage />}
             {route === 'settings' && <SettingsPage />}
             {route === 'system' && <SystemPage />}

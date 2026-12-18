@@ -10,6 +10,7 @@ import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { UsageSink } from './emitter.js';
 import type { UsageRecord } from './usage-record.js';
+import { querySortedSummaries, type UsageSummaryQuery } from './summary-query.js';
 
 export class SqliteUsageStore implements UsageSink {
   private readonly db: DatabaseSync;
@@ -143,6 +144,10 @@ export class SqliteUsageStore implements UsageSink {
       out.push(r);
     }
     return out;
+  }
+
+  querySummary(query: UsageSummaryQuery) {
+    return querySortedSummaries(this.ensureSummaryCache(), query);
   }
 
   list(fromTs: number, toTs: number): UsageRecord[] {

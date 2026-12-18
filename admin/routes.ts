@@ -618,6 +618,20 @@ export function createAdminRouter(deps: AdminRouterDeps): AdminRouteHandler {
       }
 
       // ---- 用量 / 对账看板 ----
+      if (route === 'usage/records' && method === 'GET') {
+        const params = url.searchParams;
+        sendJson(res, 200, service.listUsageRecords({
+          limit: parseIntOrUndefined(params.get('limit')),
+          offset: parseIntOrUndefined(params.get('offset')),
+          from_ts: parseIntOrUndefined(params.get('from_ts')),
+          to_ts: parseIntOrUndefined(params.get('to_ts')),
+          provider: params.get('provider') || undefined,
+          model: params.get('model') || undefined,
+          status: params.get('status') || undefined,
+          q: params.get('q') || undefined,
+        }));
+        return true;
+      }
       const recordMatch = /^usage\/records\/([^/]+)$/.exec(route);
       if (recordMatch && method === 'GET') {
         const detail = service.usageRecordDetail(decodeURIComponent(recordMatch[1]!));
