@@ -2022,3 +2022,28 @@ body {
 .ag-balances td { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .ag-balance-summary { display: grid; gap: 3px; min-width: 150px; }
 .ag-balance-summary strong { font-size: 16px; }
+
+.ag-request-row, .ag-request-detail summary { cursor: pointer; }
+.ag-table .ag-request-row:is(:hover, :focus-within) td { background: var(--ag-surface-hover); }
+.ag-request-detail { display: grid; gap: 14px; overflow-wrap: anywhere; font-size: 13px; }
+.ag-request-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ag-request-detail > :is(section, details) {
+  min-width: 0;
+  border: 1px solid var(--ag-border);
+  border-radius: 12px;
+  background: var(--ag-surface);
+  padding: 14px;
+}
+.ag-request-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(145px, 100%), 1fr));
+  gap: 12px;
+  margin: 10px 0 0;
+}
+.ag-request-grid dt { color: var(--ag-text-secondary); font-size: 12px; }
+.ag-request-grid dd { margin: 3px 0 0; font-weight: 500; }
+.ag-request-hit { color: var(--ag-success); }
+.ag-request-detail .ag-table-wrap { margin-top: 10px; }
+.ag-request-detail .ag-table :is(td, th) { padding: 6px 10px; }
+.ag-request-detail .ag-table :is(td, th):not(:first-child) { text-align: right; }
+.ag-request-detail .ag-table tbody tr:last-child { background: var(--ag-surface-raised); font-weight: 600; }

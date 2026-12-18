@@ -270,6 +270,8 @@ export interface ProviderProfile {
    * 当客户端请求 `stream: false` 时，S5 仍按流式发给上游，S6 把上游 SSE 聚合成非流式响应。
    */
   requiresUpstreamStream?(accessPath: string): boolean;
+  /** 仅指定模型或格式需要改写时，让其他请求保留直通资格。 */
+  needsRequestMutation?(accessPath: string, model?: string, format?: string): boolean;
   /**
    * 对 S4 编码后的上游请求体/请求头做 provider 专有修正（如 ChatGPT Codex 强制 `store: false`、
    * `stream: true`、注入会话 `prompt_cache_key` / `session_id` 并移除不支持的采样参数）。
@@ -278,6 +280,7 @@ export interface ProviderProfile {
     body: Record<string, unknown>,
     accessPath: string,
     headers?: Record<string, string>,
+    sessionKey?: string,
   ): void;
   /**
    * usage 归一：从**上游原始 usage 对象**导出 token 计量。

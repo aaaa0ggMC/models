@@ -65,6 +65,8 @@ import {
   type SubscriptionQuotaEndpointPort,
 } from './http/subscription-quota-endpoint.js';
 import { createOpenRouterProfile } from './providers/openrouter/index.js';
+import { sessionKeyFromHeaders } from './providers/cache-key.js';
+import { createXaiProfile } from './providers/xai/profile.js';
 import type { DeepSeekModelsResponse, DiscoveryRefreshResult } from './providers/deepseek/index.js';
 import type { MiMoModelsResponse } from './providers/mimo/index.js';
 import type { ProviderProfileRegistry } from './di/index.js';
@@ -86,7 +88,6 @@ import { FetchTransport, ScriptedTransport } from './gateway-core/transport.js';
 import type { Transport } from './gateway-core/transport.js';
 import {
   StaticRouter,
-  NOOP_ROUTE_HOOKS,
   ProviderStateFilter,
   type RouteHooks,
   type RouteRequest,
@@ -631,6 +632,7 @@ export function createDefaultProviderProfiles(): ProviderProfileRegistry {
   registry.register(createMiMoProfile());
   registry.register(createOpenAICodexProfile());
   registry.register(createOpenRouterProfile());
+  registry.register(createXaiProfile());
   return registry;
 }
 
@@ -2250,7 +2252,7 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
     capabilityRegistry.find(attempt.access_path, attempt.model, req.modality)?.internal === true;
   const routeHooks: RouteHooks =
     admin === undefined
-      ? NOOP_ROUTE_HOOKS
+      ? {}
       : new ProviderStateFilter(
           {
             isUnavailable: (provider) => providerRuntime.isUnavailable(provider),
@@ -2259,6 +2261,7 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
           },
           isScaffoldingTarget,
         );
+  routeHooks.sessionKey = (_req, ctx) => sessionKeyFromHeaders(ctx.client_raw_headers);
   const router = new StaticRouter(
     routeTable,
     capabilityRegistry,
@@ -2986,6 +2989,7 @@ function assembleAdmin(input: {
         ? {}
         : {
             usageSource: {
+              getById: (id) => input.usageSink!.records.find(r => r.request_id === id),
               list: (fromTs, toTs) =>
                 input
                   .usageSink!.records.filter((r) => r.ts >= fromTs && r.ts < toTs)

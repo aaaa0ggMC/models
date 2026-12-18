@@ -13,6 +13,7 @@ import type { BuiltinTool } from '../../ir/index.js';
 import type { ProviderProfile } from '../../di/ports.js';
 
 export const OPENROUTER_ACCESS_PATHS: readonly string[] = [
+  'openrouter',
   'openrouter.openai-chat',
   'openrouter.openai-responses',
 ];
@@ -45,5 +46,49 @@ export function createOpenRouterProfile(): ProviderProfile {
     builtinToolAcceptsConfig(): boolean {
       return false;
     },
+    needsRequestMutation(_path, model, format) {
+      return (format === undefined || format === 'openai.chat') &&
+        (model === undefined || model.toLowerCase().startsWith('anthropic/'));
+    },
+    mutateEncodedBody(body: Record<string, unknown>, accessPath: string): void {
+      if (
+        accessPath !== 'openrouter' &&
+        !accessPath.startsWith('openrouter.') &&
+        !accessPath.startsWith('openrouter-')
+      ) {
+        return;
+      }
+      // OpenRouter 官方支持顶层 cache_control: { type: 'ephemeral' }，自动为 Anthropic 模型
+      // 在最后一个可缓存块注入断点（尤其解决 openai.responses -> openai.chat 跨格式丢失断点的问题）。
+      const model = typeof body['model'] === 'string' ? body['model'].toLowerCase() : '';
+      if (!model.startsWith('anthropic/')) return;
+      if (!Array.isArray(body['messages']) || body['input'] !== undefined || /responses$/i.test(accessPath)) return;
+      if (hasInlineCacheControl(body['tools'])) return;
+      if (body['cache_control'] !== undefined) return;
+      if (hasInlineCacheControl(body['messages'])) return;
+      body['cache_control'] = { type: 'ephemeral' };
+    },
   };
+}
+
+function hasInlineCacheControl(messages: unknown): boolean {
+  if (!Array.isArray(messages)) return false;
+  for (const msg of messages) {
+    if (typeof msg !== 'object' || msg === null || Array.isArray(msg)) continue;
+    const rec = msg as Record<string, unknown>;
+    if (rec['cache_control'] !== undefined) return true;
+    if (Array.isArray(rec['content'])) {
+      for (const part of rec['content']) {
+        if (
+          typeof part === 'object' &&
+          part !== null &&
+          !Array.isArray(part) &&
+          (part as Record<string, unknown>)['cache_control'] !== undefined
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
 }

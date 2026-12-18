@@ -741,6 +741,42 @@ export interface UsageSummary {
   }>;
 }
 
+export interface UsageCostDetailDto {
+  input: number;
+  output: number;
+  cache_read: number;
+  cache_write: number;
+  reasoning: number;
+  builtin_tools: number;
+  external: number;
+  total: number;
+}
+
+export interface UsageRecordDetailDto extends Omit<UsageDashboardResponse['recent'][number], 'cash_total' | 'as_api_total'> {
+  client_format?: string;
+  provider_format?: string;
+  access_path?: string;
+  credential_id?: string;
+  key_id?: string;
+  latency_ms?: number;
+  ttfb_ms?: number;
+  trace_id?: string;
+  total_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  reasoning_tokens: number;
+  cache_hit_rate: number;
+  currency: string;
+  cost_status: string;
+  cash: UsageCostDetailDto;
+  as_api: UsageCostDetailDto;
+  price_snapshot: { currency: string; rates: Record<string, number>; source: string } | null;
+  warnings: string[];
+  error?: string;
+  has_full_message: boolean;
+  message_preview?: { request: string; response: string };
+}
+
 export interface UsageDashboardResponse {
   summary: UsageSummary;
   /** 最近 N 条 usage 记录（脱敏：无 header、无 key、无正文）。 */

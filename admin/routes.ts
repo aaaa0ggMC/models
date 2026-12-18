@@ -618,6 +618,12 @@ export function createAdminRouter(deps: AdminRouterDeps): AdminRouteHandler {
       }
 
       // ---- 用量 / 对账看板 ----
+      const recordMatch = /^usage\/records\/([^/]+)$/.exec(route);
+      if (recordMatch && method === 'GET') {
+        const detail = service.usageRecordDetail(decodeURIComponent(recordMatch[1]!));
+        sendJson(res, detail ? 200 : 404, detail ?? { error: { code: 'not_found', message: '未找到请求记录' } });
+        return true;
+      }
       if (route === 'usage' && method === 'GET') {
         const q = url.searchParams;
         const from = parseIntOrUndefined(q.get('from_ts'));

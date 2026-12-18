@@ -85,7 +85,10 @@ export class S4Encode implements Stage {
 
     const encoded = providerAdaptor.encode(req, ctx);
     encoded.headers = encoded.headers ?? {};
-    mutateEncodedBodyFor(deps.providerProfiles, ctx.route.access_path, encoded.body, encoded.headers);
+    mutateEncodedBodyFor(
+      deps.providerProfiles, ctx.route.access_path, encoded.body, encoded.headers,
+      ctx.route.session_key, ctx.route.provider_format,
+    );
     const resolvedHint = resolveHintEndpointPath(hintEndpointPath, req.resolved_model ?? req.model);
     if (resolvedHint !== undefined) {
       encoded.path = resolvedHint;

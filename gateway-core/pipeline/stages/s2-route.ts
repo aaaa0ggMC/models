@@ -134,7 +134,7 @@ export class S2Route implements Stage {
       ctx.state['fast_path_disabled_reason'] = 'alias_rewrote_model';
     }
 
-    if (eligible && hasRequestMutationFor(deps.providerProfiles, effectiveRoute.access_path)) {
+    if (eligible && hasRequestMutationFor(deps.providerProfiles, effectiveRoute.access_path, effectiveRoute.model, effectiveRoute.provider_format)) {
       eligible = false;
       ctx.state['fast_path_disabled_reason'] = 'provider_profile_mutation';
     }

@@ -102,6 +102,8 @@ export class S5Upstream implements Stage {
             attempt.access_path,
             currentEncoded.body,
             currentEncoded.headers,
+            ctx.route.session_key,
+            attempt.provider_format,
           );
           const hintPath = deps.credentialResolver.accessPath(attempt.access_path)?.transport_hints
             ?.endpoint_path;

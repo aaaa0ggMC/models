@@ -55,24 +55,30 @@ export function mutateEncodedBodyFor(
   accessPath: string | undefined,
   body: unknown,
   headers?: Record<string, string>,
+  sessionKey?: string,
+  format?: string,
 ): void {
   if (profiles === undefined || accessPath === undefined) return;
   if (typeof body !== 'object' || body === null || Array.isArray(body)) return;
-  profiles
-    .forAccessPath(accessPath)
-    ?.mutateEncodedBody?.(body as Record<string, unknown>, accessPath, headers);
+  const profile = profiles.forAccessPath(accessPath);
+  const request = body as Record<string, unknown>;
+  const model = typeof request['model'] === 'string' ? request['model'] : undefined;
+  if (profile?.needsRequestMutation?.(accessPath, model, format) === false) return;
+  profile?.mutateEncodedBody?.(request, accessPath, headers, sessionKey);
 }
 
 /** 该 access path 是否存在请求体改写或强制上游流式需求（满足任一即不可走字节直通 fast path）。 */
 export function hasRequestMutationFor(
   profiles: ProviderProfileRegistry | undefined,
   accessPath: string | undefined,
+  model?: string,
+  format?: string,
 ): boolean {
   if (profiles === undefined || accessPath === undefined) return false;
   const profile = profiles.forAccessPath(accessPath);
   if (profile === undefined) return false;
   return (
-    profile.mutateEncodedBody !== undefined ||
+    (profile.mutateEncodedBody !== undefined && profile.needsRequestMutation?.(accessPath, model, format) !== false) ||
     profile.requiresUpstreamStream?.(accessPath) === true
   );
 }

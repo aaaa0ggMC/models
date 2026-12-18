@@ -78,6 +78,8 @@ import type {
   SettingsListResponse,
   UpstreamModelDto,
   UsageDashboardResponse,
+  UsageCostDetailDto,
+  UsageRecordDetailDto,
   UsageTimeseriesBucket,
   UsageTimeseriesResponse,
   VirtualKeyCreateRequest,
@@ -161,6 +163,7 @@ export interface UsageUnitsView {
 
 /** usage 记录源（metering 的内存 sink；只读）。 */
 export interface UsageRecordSource {
+  getById?(requestId: string): import('../metering/usage-record.js').UsageRecord | undefined;
   /**
    * 读一段区间内的记录。
    *
@@ -194,6 +197,77 @@ export interface UsageRecordSource {
     fast_path: boolean;
     credential_id?: string;
   }>;
+}
+
+type DetailRecord = ReturnType<UsageRecordSource['list']>[number] & Partial<Pick<
+  import('../metering/usage-record.js').UsageRecord,
+  'client_format' | 'provider_format' | 'access_path' | 'total_ms' | 'ttfb_ms' | 'trace_id' |
+  'warnings' | 'error_code' | 'full_message'
+>>;
+
+function costDetail(cost: Partial<UsageCostDetailDto>): UsageCostDetailDto {
+  return {
+    input: cost.input ?? 0, output: cost.output ?? 0, cache_read: cost.cache_read ?? 0,
+    cache_write: cost.cache_write ?? 0, reasoning: cost.reasoning ?? 0,
+    builtin_tools: cost.builtin_tools ?? 0, external: cost.external ?? 0, total: cost.total ?? 0,
+  };
+}
+
+// 不序列化正文或任意对象键。只显示固定角色及数量，避免泄漏正文中的密钥或请求头。
+function messageSummary(value: unknown): string {
+  if (value == null) return '未记录';
+  if (Array.isArray(value)) return `${value.length} 项（已隐藏）`;
+  if (typeof value === 'object') {
+    const obj = value as { messages?: unknown; payload?: { messages?: unknown }; input?: unknown };
+    const items = obj.payload?.messages ?? obj.messages ?? obj.input;
+    if (Array.isArray(items)) {
+      const roles = items.slice(0, 8).map(item => {
+        const role = item?.role;
+        return ['system', 'developer', 'user', 'assistant', 'tool'].includes(role) ? role : '…';
+      });
+      return `${items.length} 条：${roles.join(' → ')}${items.length > 8 ? ' …' : ''}`;
+    }
+  }
+  return '已隐藏正文';
+}
+
+function usageDetail(r: DetailRecord): UsageRecordDetailDto {
+  const t: UsageUnitsView['tokens'] & { total_tokens?: number } = r.usage.units.tokens ?? {};
+  const input = t.input_tokens ?? 0;
+  const output = t.output_tokens ?? 0;
+  const read = t.cache_read_tokens ?? 0;
+  const snapshot: Partial<import('../metering/pricing.js').PriceSnapshot> | null | undefined = r.price_snapshot;
+  const currency = r.cost.currency ?? snapshot?.currency ?? 'USD';
+  const rates = Object.fromEntries(Object.entries(snapshot?.rates ?? {}).filter(([slot, rate]) =>
+    /^(input|input_cache_hit|input_cache_miss|input_cache_write|output|reasoning|cache_read|cache_write|per_request|per_1000_requests|per_1000_pages|per_10000_characters|per_hour|per_image)$/.test(slot) && Number.isFinite(rate)));
+  const full = r.full_message;
+  return {
+    request_id: r.request_id, ts: r.ts, provider: r.provider, model: r.model,
+    status: r.status, finish_reason: r.finish_reason, fast_path: r.fast_path,
+    ...(r.model_alias === undefined ? {} : { model_alias: r.model_alias }),
+    ...(r.client_format === undefined ? {} : { client_format: r.client_format }),
+    ...(r.provider_format === undefined ? {} : { provider_format: r.provider_format }),
+    ...(r.access_path === undefined ? {} : { access_path: r.access_path }),
+    ...(r.credential_id === undefined ? {} : { credential_id: r.credential_id }),
+    ...(r.auth?.key_id === undefined ? {} : { key_id: r.auth.key_id }),
+    ...(r.trace_id === undefined ? {} : { trace_id: r.trace_id }),
+    ...(r.total_ms === undefined ? {} : { latency_ms: r.total_ms }),
+    ...(r.ttfb_ms === undefined ? {} : { ttfb_ms: r.ttfb_ms }),
+    input_tokens: input, output_tokens: output, total_tokens: t.total_tokens ?? input + output,
+    cache_read_tokens: read, cache_write_tokens: t.cache_write_tokens ?? 0,
+    reasoning_tokens: t.reasoning_tokens ?? 0,
+    cache_hit_rate: input > 0 ? Math.min(1, Math.max(0, read / input)) : 0,
+    currency, cost_status: r.cost.status, cash: costDetail(r.cost.cash), as_api: costDetail(r.cost.as_api),
+    price_snapshot: snapshot ? { currency: snapshot.currency ?? currency, rates, source: snapshot.price_table_version ?? '—' } : null,
+    // ctx.warn stores "code: arbitrary detail"; never echo the free-form suffix.
+    warnings: (r.warnings ?? []).slice(0, 32).map(w => {
+      const code = /^([a-z][a-z0-9_.-]{0,63})(?::|$)/i.exec(w)?.[1];
+      return code && !/auth|header|key|token|secret|^sk-/i.test(code) ? code : '告警内容已隐藏';
+    }),
+    ...(r.error_code ? { error: r.error_code } : {}),
+    has_full_message: !!full,
+    ...(full ? { message_preview: { request: messageSummary(full.request), response: messageSummary(full.response) } } : {}),
+  };
 }
 
 /** 对账记录源。 */
@@ -2371,6 +2445,15 @@ export class AdminService {
   }
 
   // ---- 用量 / 对账看板 ----
+
+  usageRecordDetail(requestId: string) {
+    const source = this.deps.usageSource;
+    if (!source) return undefined;
+    const record = source.getById
+      ? source.getById(requestId)
+      : source.list(0, Number.MAX_SAFE_INTEGER).find(r => r.request_id === requestId);
+    return record ? usageDetail(record) : undefined;
+  }
 
   async usageDashboard(fromTs?: number, toTs?: number): Promise<UsageDashboardResponse> {
     const now = this.deps.clock.now();

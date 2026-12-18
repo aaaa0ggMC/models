@@ -160,6 +160,17 @@ export class SqliteUsageStore implements UsageSink {
     return out;
   }
 
+  getByRequestId(requestId: string): UsageRecord | undefined {
+    const row = this.db.prepare('SELECT record_json FROM usage_records WHERE request_id = ?').get(requestId);
+    if (typeof row?.['record_json'] !== 'string') return undefined;
+    try {
+      const record = JSON.parse(row['record_json']) as UsageRecord;
+      return record?.request_id === requestId ? record : undefined;
+    } catch {
+      return undefined; // 与 list 一致，忽略损坏行
+    }
+  }
+
   count(): number {
     const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM usage_records').get() as {
       cnt: number;
