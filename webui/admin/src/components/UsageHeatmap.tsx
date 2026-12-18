@@ -11,9 +11,10 @@ export function heatmapRange(now: number) {
   return { fromTs: toTs - totalDays * DAY_MS, toTs, totalDays };
 }
 
-type Metric = 'requests' | 'tokens' | 'cost';
+type Metric = 'requests' | 'tokens' | 'cost' | 'cache';
 const dollars = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 10 });
 const dateLabel = new Intl.DateTimeFormat('sv-SE', { year: 'numeric', month: '2-digit', day: '2-digit' });
+const pctLabel = (v: number) => `${v.toFixed(1)}%`;
 
 export function UsageHeatmap({ data, initialMetric = 'requests' }: {
   data: UsageTimeseriesResponse | null;
@@ -36,21 +37,31 @@ export function UsageHeatmap({ data, initialMetric = 'requests' }: {
     const date = new Date(b.from_ts + DAY_MS / 2);
     const tokens = b.input_tokens + b.output_tokens;
     const cost = Math.max(b.cash_total, b.as_api_total);
+    const cacheRead = b.cache_read_tokens ?? 0;
+    const cache = b.input_tokens > 0 ? Math.min(100, (cacheRead / b.input_tokens) * 100) : 0;
     return {
-      date, requests: b.request_count, tokens, cost,
-      detail: `${dateLabel.format(date)} · 请求 ${formatInt(b.request_count)} · Token ${formatInt(tokens)} · 费用 ${dollars.format(cost)}`,
+      date, requests: b.request_count, tokens, cost, cache,
+      input: b.input_tokens, cacheRead,
+      detail: `${dateLabel.format(date)} · 请求 ${formatInt(b.request_count)} · Token ${formatInt(tokens)} · 缓存 ${pctLabel(cache)} · 费用 ${dollars.format(cost)}`,
     };
   });
   const peak = Math.max(...days.map(d => d[metric]));
-  const total = days.reduce((sum, d) => sum + d[metric], 0);
-  const format = metric === 'cost' ? dollars.format : formatInt;
+  const totalInput = days.reduce((sum, d) => sum + d.input, 0);
+  const totalCacheRead = days.reduce((sum, d) => sum + d.cacheRead, 0);
+  const total = metric === 'cache'
+    ? (totalInput > 0 ? Math.min(100, (totalCacheRead / totalInput) * 100) : 0)
+    : days.reduce((sum, d) => sum + d[metric], 0);
+  const format = metric === 'cost' ? dollars.format : metric === 'cache' ? pctLabel : formatInt;
   const last = days.length - 1;
   let lastMonthColumn = 0;
   return <section className="ag-card ag-heat">
     <div className="ag-card-header">
       {title}
       <SegmentedControl<Metric> value={metric} onChange={setMetric} options={[
-        { value: 'requests', label: '请求' }, { value: 'tokens', label: 'Token' }, { value: 'cost', label: '费用' },
+        { value: 'requests', label: '请求' },
+        { value: 'tokens', label: 'Token' },
+        { value: 'cost', label: '费用' },
+        { value: 'cache', label: '缓存' },
       ]} />
     </div>
     <div className="ag-heat-body">

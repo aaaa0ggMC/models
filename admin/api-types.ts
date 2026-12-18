@@ -702,6 +702,8 @@ export interface UsageSummary {
   /** 输入 token 合计。 */
   input_tokens: number;
   output_tokens: number;
+  /** 缓存命中输入 token 合计。 */
+  cache_read_tokens?: number;
   /** 现金费用合计（USD，微美元精度由上游定价表决定）。 */
   cash_total: number;
   /** 等价 API 价值合计（订阅路径也照算）。 */
@@ -801,6 +803,7 @@ export interface UsageTimeseriesBucket {
   request_count: number;
   input_tokens: number;
   output_tokens: number;
+  cache_read_tokens?: number;
   cash_total: number;
   as_api_total: number;
   unpriced_count: number;
@@ -937,6 +940,7 @@ export interface VirtualKeyDto {
   providers?: string[];
   allow_message_persistence?: boolean;
   allow_streaming?: boolean;
+  allow_public?: boolean;
   allowed_plugins?: string[];
   disabled_plugins?: string[];
   allowed_modalities?: string[];
@@ -975,6 +979,7 @@ export interface VirtualKeyCreateRequest {
   providers?: string[];
   allow_message_persistence?: boolean;
   allow_streaming?: boolean;
+  allow_public?: boolean;
   allowed_plugins?: string[];
   disabled_plugins?: string[];
   allowed_modalities?: string[];
@@ -994,6 +999,7 @@ export interface VirtualKeyUpdateRequest {
   providers?: string[];
   allow_message_persistence?: boolean;
   allow_streaming?: boolean;
+  allow_public?: boolean;
   allowed_plugins?: string[];
   disabled_plugins?: string[];
   allowed_modalities?: string[];

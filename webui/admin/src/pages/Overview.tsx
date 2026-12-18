@@ -131,6 +131,10 @@ export function OverviewPage({
 
   const totalTokens = (currSummary?.input_tokens ?? 0) + (currSummary?.output_tokens ?? 0);
   const prevTotalTokens = (prevSummary?.input_tokens ?? 0) + (prevSummary?.output_tokens ?? 0);
+  const cacheHitRate =
+    currSummary && currSummary.input_tokens > 0
+      ? Math.min(100, ((currSummary.cache_read_tokens ?? 0) / currSummary.input_tokens) * 100)
+      : null;
 
   const enabledChannels = providers.filter(
     (p) => p.enabled && !isProviderAutoDisabled(p.auto_disabled),
@@ -246,6 +250,7 @@ export function OverviewPage({
               <span className="ag-secondary ag-tabular">
                 入 {formatCompactNumber(currSummary?.input_tokens)} · 出{' '}
                 {formatCompactNumber(currSummary?.output_tokens)}
+                {cacheHitRate !== null ? ` · 缓存 ${cacheHitRate.toFixed(1)}%` : ''}
               </span>
               <Sparkline values={tokSpark} />
             </div>

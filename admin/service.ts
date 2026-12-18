@@ -447,6 +447,7 @@ export function buildUsageTimeseries(
       request_count: 0,
       input_tokens: 0,
       output_tokens: 0,
+      cache_read_tokens: 0,
       cash_total: 0,
       as_api_total: 0,
       unpriced_count: 0,
@@ -466,6 +467,7 @@ export function buildUsageTimeseries(
     b.request_count += 1;
     b.input_tokens += r.usage.units.tokens?.input_tokens ?? 0;
     b.output_tokens += r.usage.units.tokens?.output_tokens ?? 0;
+    b.cache_read_tokens = (b.cache_read_tokens ?? 0) + (r.usage.units.tokens?.cache_read_tokens ?? 0);
     b.cash_total += cashUsd;
     b.as_api_total += asApiUsd;
     if (unpriced) b.unpriced_count += 1;
@@ -2394,6 +2396,7 @@ export class AdminService {
     >();
     let input_tokens = 0;
     let output_tokens = 0;
+    let cache_read_tokens = 0;
     let cash_total = 0;
     let as_api_total = 0;
     let unpriced_count = 0;
@@ -2406,6 +2409,7 @@ export class AdminService {
 
       input_tokens += r.usage.units.tokens?.input_tokens ?? 0;
       output_tokens += r.usage.units.tokens?.output_tokens ?? 0;
+      cache_read_tokens += r.usage.units.tokens?.cache_read_tokens ?? 0;
       cash_total += cashUsd;
       as_api_total += asApiUsd;
       if (unpriced) unpriced_count += 1;
@@ -2467,6 +2471,7 @@ export class AdminService {
         request_count: records.length,
         input_tokens,
         output_tokens,
+        cache_read_tokens,
         cash_total,
         as_api_total,
         by_currency: Object.fromEntries(byCurrency.entries()),
@@ -2814,6 +2819,7 @@ export class AdminService {
         ? {}
         : { allow_message_persistence: rec.allow_message_persistence }),
       ...(rec.allow_streaming === undefined ? {} : { allow_streaming: rec.allow_streaming }),
+      ...(rec.allow_public === undefined ? {} : { allow_public: rec.allow_public }),
       ...(rec.allowed_plugins === undefined ? {} : { allowed_plugins: rec.allowed_plugins }),
       ...(rec.disabled_plugins === undefined ? {} : { disabled_plugins: rec.disabled_plugins }),
       ...(rec.allowed_modalities === undefined
@@ -2875,6 +2881,7 @@ export class AdminService {
         ? {}
         : { allow_message_persistence: input.allow_message_persistence }),
       ...(input.allow_streaming === undefined ? {} : { allow_streaming: input.allow_streaming }),
+      ...(input.allow_public === undefined ? {} : { allow_public: input.allow_public }),
       ...(input.allowed_plugins === undefined ? {} : { allowed_plugins: input.allowed_plugins }),
       ...(input.disabled_plugins === undefined ? {} : { disabled_plugins: input.disabled_plugins }),
       ...(input.allowed_modalities === undefined
@@ -2979,6 +2986,7 @@ export class AdminService {
           ? {}
           : { allow_message_persistence: patch.allow_message_persistence }),
         ...(patch.allow_streaming === undefined ? {} : { allow_streaming: patch.allow_streaming }),
+        ...(patch.allow_public === undefined ? {} : { allow_public: patch.allow_public }),
         ...(patch.allowed_plugins === undefined ? {} : { allowed_plugins: patch.allowed_plugins }),
         ...(patch.disabled_plugins === undefined
           ? {}
@@ -3131,6 +3139,7 @@ export class AdminService {
     const byProvider = new Map<string, { request_count: number; cash_total: number }>();
     let input_tokens = 0;
     let output_tokens = 0;
+    let cache_read_tokens = 0;
     let cash_total = 0;
     let error_count = 0;
     for (const r of records) {
@@ -3138,6 +3147,7 @@ export class AdminService {
       const cashUsd = toUsdAmount(r.cost.cash.total, currency);
       input_tokens += r.usage.units.tokens?.input_tokens ?? 0;
       output_tokens += r.usage.units.tokens?.output_tokens ?? 0;
+      cache_read_tokens += r.usage.units.tokens?.cache_read_tokens ?? 0;
       cash_total += cashUsd;
       if (r.status !== 'success') error_count += 1;
       const m = byModel.get(r.model) ?? { request_count: 0, cash_total: 0 };

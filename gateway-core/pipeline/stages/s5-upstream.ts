@@ -96,7 +96,13 @@ export class S5Upstream implements Stage {
           state.materialized = true;
           state.providerAdaptor = nextAdaptor;
           currentEncoded = nextAdaptor.encode(withOverrides, ctx);
-          mutateEncodedBodyFor(deps.providerProfiles, attempt.access_path, currentEncoded.body);
+          currentEncoded.headers = currentEncoded.headers ?? {};
+          mutateEncodedBodyFor(
+            deps.providerProfiles,
+            attempt.access_path,
+            currentEncoded.body,
+            currentEncoded.headers,
+          );
           const hintPath = deps.credentialResolver.accessPath(attempt.access_path)?.transport_hints
             ?.endpoint_path;
           const profilePath = endpointPathFor(deps.providerProfiles, attempt.access_path);

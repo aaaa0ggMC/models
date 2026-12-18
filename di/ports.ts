@@ -271,10 +271,14 @@ export interface ProviderProfile {
    */
   requiresUpstreamStream?(accessPath: string): boolean;
   /**
-   * 对 S4 编码后的上游请求体做 provider 专有修正（如 ChatGPT Codex 强制 `store: false`、
-   * `stream: true` 并移除不支持的 `temperature` / `top_p` / `stream_options`）。
+   * 对 S4 编码后的上游请求体/请求头做 provider 专有修正（如 ChatGPT Codex 强制 `store: false`、
+   * `stream: true`、注入会话 `prompt_cache_key` / `session_id` 并移除不支持的采样参数）。
    */
-  mutateEncodedBody?(body: Record<string, unknown>, accessPath: string): void;
+  mutateEncodedBody?(
+    body: Record<string, unknown>,
+    accessPath: string,
+    headers?: Record<string, string>,
+  ): void;
   /**
    * usage 归一：从**上游原始 usage 对象**导出 token 计量。
    *

@@ -363,6 +363,7 @@ export interface UsageSummary {
   request_count: number;
   input_tokens: number;
   output_tokens: number;
+  cache_read_tokens?: number;
   cash_total: number;
   as_api_total: number;
   by_currency?: Record<string, { cash_total: number; as_api_total: number; requests: number }>;
@@ -429,6 +430,7 @@ export interface UsageTimeseriesBucket {
   request_count: number;
   input_tokens: number;
   output_tokens: number;
+  cache_read_tokens?: number;
   cash_total: number;
   as_api_total: number;
   by_currency?: Record<string, { cash_total: number; as_api_total: number; requests: number }>;
@@ -490,6 +492,7 @@ export interface VirtualKeyDto {
   providers?: string[];
   allow_message_persistence?: boolean;
   allow_streaming?: boolean;
+  allow_public?: boolean;
   allowed_plugins?: string[];
   disabled_plugins?: string[];
   allowed_modalities?: string[];
@@ -524,6 +527,7 @@ export interface VirtualKeyCreateRequest {
   providers?: string[];
   allow_message_persistence?: boolean;
   allow_streaming?: boolean;
+  allow_public?: boolean;
   allowed_plugins?: string[];
   disabled_plugins?: string[];
   allowed_modalities?: string[];
@@ -541,6 +545,7 @@ export interface VirtualKeyUpdateRequest {
   providers?: string[];
   allow_message_persistence?: boolean;
   allow_streaming?: boolean;
+  allow_public?: boolean;
   allowed_plugins?: string[];
   disabled_plugins?: string[];
   allowed_modalities?: string[];
