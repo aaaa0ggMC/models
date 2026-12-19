@@ -60,6 +60,7 @@ import {
   MiMoBalanceClient,
 } from './providers/mimo/index.js';
 import { createOpenAICodexProfile } from './providers/openai-codex/profile.js';
+import { createCreditEndpoint, createKeyUsageAggregator, type CreditEndpointPort } from './http/credit-endpoint.js';
 import {
   createSubscriptionQuotaEndpoint,
   type SubscriptionQuotaEndpointPort,
@@ -274,7 +275,7 @@ export interface GatewayOptions {
   /** 余额探测端口（可选；管理面的"余额探测"按钮用）。 */
   balanceProbe?: import('./admin/service.js').BalanceProbePort;
   /** usage 记录源（可选；管理面看板用）。 */
-  usageSource?: import('./admin/service.js').UsageRecordSource;
+  usageSource?: import('./admin/service.js').UsageRecordSource & { getRevision?: () => number };
   /** 对账记录源（可选；管理面看板用）。 */
   reconciliationSource?: import('./admin/service.js').ReconciliationSource;
   /** 管理面静态资源根目录（webui/admin/）。 */
@@ -418,6 +419,7 @@ export interface Gateway {
   /** OpenAI 兼容音频端点（`/v1/audio/*`；与 toolEndpoints 共用同一批上游客户端）。 */
   audioEndpoints: AudioEndpoints;
   subscriptionQuotaEndpoints: SubscriptionQuotaEndpointPort;
+  creditEndpoints: CreditEndpointPort;
   /**
    * 模态端点（image / embedding / decision；不跑 pipeline）。
    *
@@ -1129,7 +1131,16 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
       : new DefaultVirtualKeyStore(options.recordStore, clock);
   // deny-first 的放行开关（三态语义见下面注入处的注释）
   const permissiveDataPlane = config.permissiveEnabled ?? mode === 'test';
+  const keyUsageAggregator = createKeyUsageAggregator({
+    usageReader: options.usageSource ?? { list: () => usageSink?.records ?? [] },
+  });
+  const creditEndpoints = createCreditEndpoint({
+    ...(virtualKeyStore === undefined ? {} : { virtualKeys: virtualKeyStore }),
+    usageAggregator: keyUsageAggregator,
+    clock,
+  });
   const dataPlaneAuth = new DataPlaneAuthenticator({
+    getKeyUsedMicros: (keyId) => keyUsageAggregator.getUsedMicros(keyId),
     ...(virtualKeyStore === undefined ? {} : { store: virtualKeyStore }),
     clock,
     ...(config.accessToken === undefined ? {} : { accessToken: config.accessToken }),
@@ -2808,6 +2819,7 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
      */
     audioEndpoints,
     subscriptionQuotaEndpoints,
+    creditEndpoints,
     ...(virtualKeyStore === undefined ? {} : { virtualKeys: virtualKeyStore }),
     dataPlaneAuth,
     ...(settingsService === undefined ? {} : { settings: settingsService }),

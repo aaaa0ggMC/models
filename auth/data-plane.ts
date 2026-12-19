@@ -64,6 +64,8 @@ import {
 } from '../storage/virtual-keys.js';
 
 export interface DataPlaneAuthenticatorOptions {
+  /** 当前累计已用额度（微美元）；未注入时不执行预算拦截。 */
+  getKeyUsedMicros?: (keyId: string) => Promise<number> | number;
   /** 虚拟 key 存储（注入了才有虚拟 key 模式）。 */
   store?: VirtualKeyStore;
   /** `AG_ACCESS_TOKEN` 的值（极简模式）。**只从 di/config.ts 读 env 后传进来**。 */
@@ -92,6 +94,14 @@ export interface DataPlaneAuthDescription {
   access_token_configured: boolean;
   /** 因为互斥而被忽略的配置（人类可读的原因）。 */
   ignored: string[];
+}
+
+export function isBudgetExemptPath(path: string): boolean {
+  const pathname = path.split('?', 1)[0] ?? '';
+  return pathname === '/v1/credit' || pathname === '/v1/credits' ||
+    pathname === '/v1/models' || pathname.startsWith('/v1/models/') ||
+    pathname === '/v1/schema' || pathname.startsWith('/v1/schema/') ||
+    pathname === '/v1/openapi.json' || pathname === '/v1/subscription/quota';
 }
 
 export class DataPlaneAuthenticator implements Authenticator {
@@ -196,6 +206,22 @@ export class DataPlaneAuthenticator implements Authenticator {
           ok: false,
           error: authError('来源 IP 不在该 key 的允许列表中', 403),
         };
+      }
+      const budget = resolved.key.record.budget_micros;
+      if (this.options.getKeyUsedMicros !== undefined && budget !== undefined && budget > 0 &&
+          !isBudgetExemptPath(request.path)) {
+        const usedMicros = await this.options.getKeyUsedMicros(resolved.key.key_id);
+        if (usedMicros >= budget) {
+          return {
+            ok: false,
+            error: createCanonicalError(
+              'quota_exceeded',
+              `该 API key 已达到预算上限（$${(budget / 1_000_000).toFixed(4).replace(/\.?0+$/, '')}）`,
+              'req_auth',
+              { http_status: 429 },
+            ),
+          };
+        }
       }
       return this.toSuccess(resolved.key);
     }

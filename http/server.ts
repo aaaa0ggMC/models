@@ -44,6 +44,7 @@ import type { ChatImageBridge } from './chat-image-bridge.js';
 import type { ModalityMismatchGuard } from './error-guidance.js';
 import type { ModelAccessScope } from './models-endpoint.js';
 import type { SubscriptionQuotaEndpointPort } from './subscription-quota-endpoint.js';
+import type { CreditAuthContext, CreditEndpointPort } from './credit-endpoint.js';
 
 /**
  * 脱敏：只保留白名单头，其余丢弃（含鉴权头）。
@@ -181,6 +182,7 @@ export interface HttpServerOptions {
   models?: ModelEndpointsPort;
   /** 订阅额度查询端点（GET /v1/subscription/quota；可选，自动受数据面鉴权保护）。 */
   subscriptionQuota?: SubscriptionQuotaEndpointPort;
+  credit?: CreditEndpointPort;
   /**
    * 独立工具端点（可选；不注入则 `/v1/tools/*` 走 404）。
    *
@@ -372,6 +374,7 @@ export function createHttpServer(options: HttpServerOptions): Server {
       chatImageBridge,
       modalityMismatchGuard,
       subscriptionQuota,
+      options.credit,
     ).catch((err) => {
       if (isClientDisconnectError(err)) {
         if (!res.writableEnded) res.destroy();
@@ -461,6 +464,7 @@ async function handleRequest(
   chatImageBridge: ChatImageBridge | undefined,
   modalityMismatchGuard: ModalityMismatchGuard | undefined,
   subscriptionQuota: SubscriptionQuotaEndpointPort | undefined,
+  credit: CreditEndpointPort | undefined,
 ): Promise<void> {
   const url = new URL(req.url ?? '/', 'http://localhost');
   const path = url.pathname;
@@ -485,6 +489,7 @@ async function handleRequest(
   // 自己在 S0 也鉴权（那是为了拿 key_id 做归因与限额），这里是为**不跑 S0 的注入
   // 端口**（models / tools / audio / modalities）补上同一道门。幂等且廉价（本地查一次）。
   let authKeyId: string | undefined;
+  let authVia: CreditAuthContext['via'];
   let authScope: ModelAccessScope | undefined;
   const clientIp = extractClientIp(req);
   if (isDataPlanePath(path)) {
@@ -523,12 +528,19 @@ async function handleRequest(
       raw_body: Buffer.alloc(0),
     });
     if (!auth.ok) {
-      const status = auth.error.http_status ?? 401;
+      const quota = auth.error.code === 'quota_exceeded';
+      const status = quota ? 429 : auth.error.http_status ?? 401;
       res.writeHead(status, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ error: { message: auth.error.message, type: 'auth_failed' } }));
+      res.end(JSON.stringify({ error: {
+        message: auth.error.message,
+        type: quota ? 'insufficient_quota' : auth.error.code ?? 'auth_failed',
+        ...(quota ? { code: auth.error.code } : {}),
+      } }));
       return;
     }
     authKeyId = auth.key_id;
+    // 内部 first_party 身份不属于数据面额度查询的三种认证模式。
+    authVia = auth.via === 'first_party' ? undefined : auth.via;
     if (
       auth.allowed_providers !== undefined ||
       auth.allowed_models !== undefined ||
@@ -553,6 +565,21 @@ async function handleRequest(
   // ---- 元数据面：模型目录（GET /v1/models、GET /v1/models/{id}、/ag/models/sync）----
   if (models !== undefined && isModelsPath(path)) {
     await handleModelsRequest(req, res, url, models, authScope);
+    return;
+  }
+
+  if (credit !== undefined && (path === '/v1/credit' || path === '/v1/credits')) {
+    if ((req.method ?? 'GET') !== 'GET') {
+      res.writeHead(405, { 'content-type': 'application/json', allow: 'GET' });
+      res.end(JSON.stringify({ error: { message: '仅支持 GET', type: 'method_not_allowed' } }));
+      return;
+    }
+    const result = await credit.getCredit({
+      key_id: authKeyId ?? 'anonymous',
+      ...(authVia === undefined ? {} : { via: authVia }),
+    });
+    res.writeHead(result.status, result.headers);
+    res.end(result.body);
     return;
   }
 

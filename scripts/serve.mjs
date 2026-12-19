@@ -162,6 +162,7 @@ const gateway = createGateway({
   adminStaticRoot: path.join(DIST, 'webui', 'admin'),
   adminAccessToken: ADMIN_TOKEN,
   usageSource: {
+    getRevision: () => usageSink.getRevision(),
     querySummary: (query) => usageSink.querySummary(query),
     getById: (id) => usageSink.getByRequestId(id),
     list: (fromTs, toTs) =>
@@ -232,6 +233,7 @@ const server = await startHttpServer({
   adminHandler: gateway.admin.routeHandler,
   models,
   subscriptionQuota: gateway.subscriptionQuotaEndpoints,
+  credit: gateway.creditEndpoints,
   tools: gateway.toolEndpoints,
   audio: gateway.audioEndpoints,
   modalities: gateway.modalityEndpoints,
