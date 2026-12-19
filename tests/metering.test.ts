@@ -74,6 +74,22 @@ describe('MemoryUsageEmitter', () => {
     expect(emitter.depth()).toBe(0);
   });
 
+  it('自动下沉期间仍可查询待入账请求，退出冲刷等待写入完成', async () => {
+    let release!: () => void;
+    const writing = new Promise<void>(resolve => { release = resolve; });
+    const emitter = new MemoryUsageEmitter({ autoFlush: false, batchSize: 1 });
+    emitter.setSink({ write: () => writing });
+    emitter.emit(makeRecord('req_1'));
+    let finished = false;
+    const shutdown = emitter.flush().then(() => { finished = true; });
+    await Promise.resolve();
+    expect(finished).toBe(false);
+    expect([...emitter.pendingRecords()].map(r => r.request_id)).toEqual(['req_1']);
+    release();
+    await shutdown;
+    expect([...emitter.pendingRecords()]).toEqual([]);
+  });
+
   it('队列满按 drop_oldest 丢最旧 + 计数，不阻塞不抛', () => {
     const emitter = new MemoryUsageEmitter({
       capacity: 3,

@@ -13,9 +13,10 @@
 
 import type { PipelineDeps, PipelineState, Stage } from '../types.js';
 import { applyProviderUsageProfile } from '../provider-profile.js';
-import { createUsageRecord, type ToolCallUsage } from '../../../metering/usage-record.js';
-import { toUsdAmount } from '../../../metering/pricing.js';
-import { asChatResponsePayload, emptyUsage, CTX_STATE_KEYS } from '../../../ir/index.js';
+import { usageByProvider } from '../../routing-telemetry.js';
+import { createUsageRecord, zeroCost, type ToolCallUsage } from '../../../metering/usage-record.js';
+import { toUsdAmount, type PricingResult } from '../../../metering/pricing.js';
+import { asChatResponsePayload, emptyUsage, mergeTokenUsage, CTX_STATE_KEYS } from '../../../ir/index.js';
 import type { UsageRecord } from '../../../metering/usage-record.js';
 
 export class S10UsageEmitter implements Stage {
@@ -23,8 +24,19 @@ export class S10UsageEmitter implements Stage {
   readonly name = 'UsageEmitter';
 
   async execute(state: PipelineState, deps: PipelineDeps): Promise<void> {
+    try {
+      this.emit(state, deps);
+    } catch {
+      // 定价、用量归一或旁路实现异常均不应触发已成功响应的二次写出。
+      state.ctx.warn('metering_failed');
+      deps.logger.warn('S10 metering failed', { request_id: state.ctx.request_id });
+    }
+  }
+
+  private emit(state: PipelineState, deps: PipelineDeps): void {
     const started = deps.clock.now();
     const { ctx } = state;
+    if (!ctx.route) return;
 
     const toolCalls: ToolCallUsage[] = [];
     const traceTools =
@@ -33,49 +45,43 @@ export class S10UsageEmitter implements Stage {
       toolCalls.push({ name: t.tool, ok: t.ok, duration_ms: t.duration_ms });
     }
 
-    // provider 特定的 usage 归一（计量边界）：按 access path 查 profile，把厂商专有
-    // usage 字段名（DeepSeek 的 prompt_cache_hit_tokens …）映射成 canonical。
-    // 快/慢路径、流式/非流式的原始 usage 都逐字段保留在 raw 里（40 §2.2c I4），
-    // 因此这一个点就能覆盖全部路径；没有 profile 时是恒等变换。
-    const usage =
-      applyProviderUsageProfile(state.usage, ctx.route.access_path, deps.providerProfiles) ??
-      state.usage ??
-      emptyUsage('provider');
-    // 写回 state.usage：successOutcome / trace 都在 S10 之后读它，让 outcome、
-    // UsageRecord、RequestTrace 三处看到同一份归一后的 usage（否则会出现
-    // 「记录里缓存命中已归一、outcome 里还是 0」的口径分裂）。
-    if (usage !== undefined) state.usage = usage;
-
-    // ---- 定价（请求时一次性算清 + 快照固化；缺服务 = unpriced）----
-    // 档位由请求**开始时间**定（流式跨峰谷边界时确定性优先，见 pricing-service.ts）。
-    const estimateText = estimateTextOf(state);
-    // 订阅/按量由**本次实际用的那把凭据**决定（key 前缀，官方明文判据），不由模型
-    // 也不由路径决定：同一条 access path 上可以同时有一把 `tp-`（订阅）和一把
-    // `sk-`（按量）——MiMo 官方明文两者不互通。按路径判会把一次按量用量的现金
-    // 成本记成 0（或反过来），而对账时两边都看不出错。分不清时不传 subscription
-    // （照算 cash，保守方向）。
     const usedCredentialId = ctx.state[CTX_STATE_KEYS.ATTEMPT_CREDENTIAL_ID] as string | undefined;
-    const usedCredential =
-      usedCredentialId === undefined
-        ? undefined
-        : deps.credentialResolver
-            .credentialsFor(ctx.route.access_path)
-            .find((c) => c.id === usedCredentialId);
-    const subscription =
-      deps.credentialResolver.billingModeFor?.(ctx.route.access_path, usedCredential) ===
-      'subscription';
-    const priced =
-      deps.pricingService === undefined
-        ? undefined
-        : deps.pricingService.price({
-            ts: ctx.started_at,
-            model: ctx.route.model,
-            usage,
-            provider: ctx.route.provider,
-            ...(ctx.route.access_path === undefined ? {} : { access_path: ctx.route.access_path }),
-            ...(estimateText === undefined ? {} : { estimateText }),
-            ...(subscription ? { subscription: true } : {}),
-          });
+    // 按轮归一、定价：合并后再定价会跨越上下文价格档位，也会丢掉换钥信息。
+    const inputs = state.turn_usages ?? [{
+      provider: ctx.route.provider, model: ctx.route.model, access_path: ctx.route.access_path,
+      credential_id: usedCredentialId, usage: state.usage ?? emptyUsage('provider'),
+      estimateText: estimateTextOf(state),
+    }];
+    const turns = inputs.map(({ estimateText, ...turn }) => {
+      const { provider, model, access_path, credential_id } = turn;
+      const usage = applyProviderUsageProfile(turn.usage, access_path, deps.providerProfiles) ?? turn.usage;
+      const credential = credential_id === undefined ? undefined :
+        deps.credentialResolver.credentialsFor(access_path).find(c => c.id === credential_id);
+      const subscription = deps.credentialResolver.billingModeFor?.(access_path, credential) === 'subscription';
+      let pricing: PricingResult | undefined;
+      try {
+        pricing = deps.pricingService?.price({
+          ts: ctx.started_at, provider, model, access_path, usage, estimateText,
+          ...(subscription ? { subscription: true } : {}),
+        });
+      } catch {
+        // 定价暂时不可用时保留 token 和凭据归属，避免漏掉整笔记录。
+        ctx.warn('pricing_failed');
+        pricing = { cost: { cash: zeroCost(), as_api: zeroCost(), status: 'pending_price' }, price_snapshot: null };
+      }
+      return { ...turn, usage: pricing?.estimated_usage ?? usage, pricing };
+    });
+    const usage = turns.length === 1 ? turns[0]!.usage : emptyUsage('provider');
+    if (turns.length > 1) {
+      for (const turn of turns) {
+        if (turn.usage.source === 'estimated') usage.source = 'estimated';
+        const tokens = turn.usage.units.tokens;
+        if (!tokens) { ctx.warn('usage_missing'); continue; }
+        usage.units.tokens = usage.units.tokens ? mergeTokenUsage(usage.units.tokens, tokens) : tokens;
+      }
+    }
+    state.usage = usage;
+    const priced = turns.length === 1 ? turns[0]!.pricing : sumPrices(turns.flatMap(t => t.pricing ?? []));
 
     const record: UsageRecord = createUsageRecord({
       request_id: ctx.request_id,
@@ -92,7 +98,7 @@ export class S10UsageEmitter implements Stage {
       model: ctx.route.model,
       model_alias: state.shallow?.model,
       fast_path: ctx.fast_path,
-      attempts: ctx.route.attempt_plan.length,
+      attempts: state.trace.attempts.length,
       stream: state.shallow?.stream === true,
       ttfb_ms: state.ttfb_ms ?? 0,
       total_ms: deps.clock.now() - ctx.started_at,
@@ -120,7 +126,7 @@ export class S10UsageEmitter implements Stage {
       error_code: state.error?.code,
       tool_calls: toolCalls,
       agentic_turns: state.turns,
-      ...(deps.config.saveFullMessages === true
+      ...(deps.config.saveFullMessages === true && ctx.auth.allow_message_persistence !== false
         ? {
             full_message: {
               request: state.canonical_override ?? state.canonical ?? state.shallow,
@@ -132,16 +138,9 @@ export class S10UsageEmitter implements Stage {
 
     // 补齐 RequestTrace（20 §8）
     state.trace.fast_path = ctx.fast_path;
-    state.trace.attempts = [
-      {
-        provider: ctx.route.provider,
-        model: ctx.route.model,
-        status: state.upstream_status ?? 0,
-        ttfb_ms: state.ttfb_ms ?? 0,
-        total_ms: deps.clock.now() - ctx.started_at,
-        ...(state.error === undefined ? {} : { error: state.error.code }),
-      },
-    ];
+    if (turns.length > 1 || (state.turn_usages && state.error)) record.agentic_usage = turns;
+    const lastAttempt = state.trace.attempts.at(-1);
+    if (lastAttempt && state.error) lastAttempt.error = state.error.code;
     state.trace.stages = ctx.metrics;
     state.trace.usage = usage ?? record.usage;
     state.trace.finish_reason =
@@ -162,7 +161,11 @@ export class S10UsageEmitter implements Stage {
         record.cost.cash.total,
         record.cost.currency ?? record.price_snapshot?.currency,
       );
-      deps.routingTelemetry?.recordUsageEvent({
+      if (record.agentic_usage?.length) {
+        for (const [provider, row] of usageByProvider(record)) {
+          deps.routingTelemetry?.recordUsageEvent({ request_id: record.request_id, ts: record.ts, provider, ...row });
+        }
+      } else if (record.attempts > 0) deps.routingTelemetry?.recordUsageEvent({
         request_id: record.request_id,
         ts: record.ts,
         provider: record.provider,
@@ -192,7 +195,7 @@ export class S10UsageEmitter implements Stage {
  * `onResponse` 插件链之后的那一份。客户端拿到的就是它（非流式下 S8 的字节在 S9 之后
  * 才 flush），所以估算必须基于同一份——否则会出现「客户端拿到 A、账按 B 估」。
  */
-function estimateTextOf(state: PipelineState): string | undefined {
+export function estimateTextOf(state: PipelineState): string | undefined {
   const response = state.final_response ?? state.response ?? state.aggregated;
   if (response === undefined) return undefined;
   const payload = asChatResponsePayload(response);
@@ -201,4 +204,25 @@ function estimateTextOf(state: PipelineState): string | undefined {
     .filter((p): p is { type: 'text'; text: string } => p.type === 'text')
     .map((p) => p.text)
     .join('');
+}
+
+function sumPrices(prices: PricingResult[]): PricingResult | undefined {
+  if (!prices.length) return undefined;
+  const currency = prices[0]!.cost.currency ?? 'USD';
+  const mixed = prices.some(p => (p.cost.currency ?? 'USD') !== currency);
+  const result: PricingResult = {
+    cost: { cash: zeroCost(), as_api: zeroCost(), status: 'priced', currency: mixed ? 'USD' : currency },
+    price_snapshot: null, // 真实快照保留在各轮，不能用末轮价格代表整笔。
+  };
+  for (const { cost, estimate_method } of prices) {
+    if (estimate_method) result.estimate_method = estimate_method;
+    if (cost.status === 'pending_price' || result.cost.status === 'priced') result.cost.status = cost.status;
+    for (const side of ['cash', 'as_api'] as const) {
+      for (const key of Object.keys(cost[side]) as (keyof typeof cost.cash)[]) {
+        const amount = cost[side][key];
+        result.cost[side][key] += mixed ? toUsdAmount(amount, cost.currency) : amount;
+      }
+    }
+  }
+  return result;
 }

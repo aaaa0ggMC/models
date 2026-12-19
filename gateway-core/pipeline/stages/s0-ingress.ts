@@ -11,6 +11,7 @@
  *   4. 都不命中 → 400 unsupported_format。
  */
 
+import { createHash } from 'node:crypto';
 import type { CanonicalError, FormatId } from '../../../ir/index.js';
 import type {
   AuthExemption,
@@ -298,6 +299,13 @@ export class S0Ingress implements Stage {
           }),
     };
 
+    // 认证后按 key 隔离会话；不把客户端原始会话标识交给插件和上游。
+    for (const name of ['x-session-id', 'x-opencode-session']) {
+      const id = ctx.client_raw_headers[name];
+      if (id !== undefined) ctx.client_raw_headers[name] = createHash('sha256')
+        .update(JSON.stringify([auth.key_id, id])).digest('hex');
+    }
+
     // 2a) 模态白名单校验
     if (
       auth.allowed_modalities !== undefined &&
@@ -330,7 +338,7 @@ export class S0Ingress implements Stage {
     }
 
     // 3) 超时预算：client 超时、provider 超时、全局上限三者取最小（20 §S0）
-    const deadline = deps.clock.now() + deps.config.globalTimeoutMs;
+    const deadline = ctx.started_at + deps.config.globalTimeoutMs;
     ctx.deadline = deadline;
 
     ctx.recordStage(this.id, deps.clock.now() - started, `format=${format}`);
@@ -427,7 +435,7 @@ export function createContext(
     started_at: now,
     deadline: now + 300_000,
     client_format: 'openai.chat',
-    client_raw_headers: headers,
+    client_raw_headers: { ...headers },
     auth: { key_id: 'pending' },
     ...(traceId === undefined ? {} : { trace_id: traceId }),
     onDisableFastPath,

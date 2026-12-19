@@ -95,6 +95,7 @@ export class S3OnRequest implements Stage {
       // 插件改写了内容 → 关闭 fast path（20 §4.1 第三条）
       if (ctx.fast_path) ctx.disableFastPath('plugin rewrote canonical');
       state.canonical = rewritten;
+      if (state.canonical_override !== undefined) state.canonical_override = rewritten;
       req = rewritten;
       state.materialized = true;
     }

@@ -72,10 +72,30 @@ export interface ProviderTelemetrySnapshot {
 
 export interface RoutingUsageSample {
   request_id?: string;
+  attempts?: number;
   ts: number;
   provider: string;
   usage: { units: { tokens?: { input_tokens?: number; output_tokens?: number } } };
   cost: { cash: { total: number }; currency?: string };
+  agentic_usage?: Array<{
+    provider: string;
+    usage: RoutingUsageSample['usage'];
+    pricing?: { cost: RoutingUsageSample['cost'] };
+  }>;
+}
+
+/** 同一请求在每个渠道只计一次，费用和 token 按实际完成该轮的渠道归属。 */
+export function usageByProvider(record: RoutingUsageSample) {
+  const totals = new Map<string, { tokens: number; cash_usd: number }>();
+  for (const turn of record.agentic_usage ?? []) {
+    const row = totals.get(turn.provider) ?? { tokens: 0, cash_usd: 0 };
+    const tokens = turn.usage.units.tokens;
+    row.tokens += (tokens?.input_tokens ?? 0) + (tokens?.output_tokens ?? 0);
+    const cost = turn.pricing?.cost;
+    if (cost) row.cash_usd += toUsdAmount(cost.cash.total, cost.currency);
+    totals.set(turn.provider, row);
+  }
+  return totals;
 }
 
 export interface RoutingTelemetryHubDeps {
@@ -308,7 +328,8 @@ export class DefaultRoutingTelemetryHub implements RoutingTelemetryHub {
       fetched_at?: number;
     },
   ): void {
-    const prev = this.quotas.get(provider);
+    // 带状态的是完整探测结果；仅补余额支持标记时才合并旧窗口。
+    const prev = data.quota_status === undefined ? this.quotas.get(provider) : undefined;
     this.quotas.set(provider, {
       ...(data.balance_supported === undefined
         ? prev?.balance_supported !== undefined
@@ -355,7 +376,9 @@ export class DefaultRoutingTelemetryHub implements RoutingTelemetryHub {
           ? { monthly: prev.monthly }
           : {}
         : { monthly: data.monthly }),
-      fetched_at: data.fetched_at ?? this.deps.clock.now(),
+      // 仅更新余额标志时不能延长原订阅窗口的相对重置时间。
+      fetched_at: prev && !data.h5 && !data.weekly && !data.monthly
+        ? prev.fetched_at : data.fetched_at ?? this.deps.clock.now(),
     });
   }
 
@@ -515,23 +538,31 @@ export class DefaultRoutingTelemetryHub implements RoutingTelemetryHub {
       quota?.balance_supported ??
       (bal !== undefined || cred !== undefined ? true : undefined);
 
+    // 已重置的窗口不能继续阻断路由；下次探测前额度未知。
+    const active = (win?: SubscriptionWindowQuota) => {
+      if (!win || !quota) return {};
+      const reset = win.reset_at !== undefined ? (win.reset_at > 1e12 ? win.reset_at : win.reset_at * 1000) :
+        win.reset_after_seconds === undefined ? undefined : quota.fetched_at + win.reset_after_seconds * 1000;
+      if (reset === undefined) return win;
+      return reset <= now ? {} : { ...win, reset_after_seconds: Math.ceil((reset - now) / 1000) };
+    };
     const h5Window: SubscriptionWindowQuota = {
       requests: windowAgg.requests,
       tokens: windowAgg.tokens,
       cash_usd: windowAgg.cash_usd,
-      ...(quota?.h5 ?? {}),
+      ...active(quota?.h5),
     };
     const weeklyWindow: SubscriptionWindowQuota = {
       requests: weeklyAgg.requests,
       tokens: weeklyAgg.tokens,
       cash_usd: weeklyAgg.cash_usd,
-      ...(quota?.weekly ?? {}),
+      ...active(quota?.weekly),
     };
     const monthlyWindow: SubscriptionWindowQuota = {
       requests: monthlyAgg.requests,
       tokens: monthlyAgg.tokens,
       cash_usd: monthlyAgg.cash_usd,
-      ...(quota?.monthly ?? {}),
+      ...active(quota?.monthly),
     };
 
     const fetchedCandidates = [bal?.fetched_at, cred?.fetched_at, quota?.fetched_at].filter(
@@ -656,6 +687,14 @@ export class DefaultRoutingTelemetryHub implements RoutingTelemetryHub {
     if (this.deps.usageReader !== undefined) {
       const records = this.deps.usageReader.list(from30d, now + 1);
       for (const r of records) {
+        if (r.attempts === 0) continue;
+        if (r.agentic_usage?.length) {
+          for (const [provider, row] of usageByProvider(r)) {
+            if (r.request_id) seenByProvider.get(provider)?.add(r.request_id);
+            addSample(provider, r.ts, row.tokens, row.cash_usd);
+          }
+          continue;
+        }
         if (!providerSet.has(r.provider)) continue;
         if (r.request_id) seenByProvider.get(r.provider)?.add(r.request_id);
         const tokens =

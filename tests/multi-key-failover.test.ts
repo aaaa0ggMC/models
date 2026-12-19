@@ -619,7 +619,7 @@ describe('按凭据记账：UsageRecord.credential_id 与看板 by_credential', 
       [envCredentialId(ACCESS_PATH, 1), envCredentialId(ACCESS_PATH, 2)].sort(),
     );
     expect(dash.summary.by_provider).toEqual([
-      { provider: 'deepseek', request_count: 2, cash_total: 0 },
+      { provider: 'deepseek', request_count: 2, cash_total: 0, as_api_total: 0 },
     ]);
     // 双口径照旧：cash 与 as_api 都在 summary 上，按 key 拆的是用量归属
     expect(dash.summary.as_api_total).toBeGreaterThanOrEqual(0);
@@ -636,7 +636,7 @@ describe('按凭据记账：UsageRecord.credential_id 与看板 by_credential', 
       FIXED_NOW + 60_000,
     );
     expect(dash.summary.by_credential).toEqual([
-      { credential: UNATTRIBUTED_CREDENTIAL, request_count: 1, cash_total: 0 },
+      { credential: UNATTRIBUTED_CREDENTIAL, request_count: 1, cash_total: 0, as_api_total: 0 },
     ]);
     await close(h);
   });

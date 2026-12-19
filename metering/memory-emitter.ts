@@ -27,6 +27,7 @@ export interface MemoryUsageEmitterOptions {
 
 export class MemoryUsageEmitter implements UsageEmitter {
   private queue: UsageRecord[] = [];
+  private readonly writing = new Set<UsageRecord[]>();
   private droppedCount = 0;
   private sink: UsageSink | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
@@ -81,6 +82,12 @@ export class MemoryUsageEmitter implements UsageEmitter {
     return this.queue.length;
   }
 
+  /** 供额度读取合并刚完成但尚未落库的请求，不复制正文。 */
+  *pendingRecords(): Iterable<UsageRecord> {
+    for (const batch of this.writing) yield* batch;
+    yield* this.queue;
+  }
+
   dropped(): number {
     return this.droppedCount;
   }
@@ -88,13 +95,17 @@ export class MemoryUsageEmitter implements UsageEmitter {
   /** 冲刷：把队列里的记录交给下游。并发安全（串行化）。 */
   async flush(): Promise<UsageRecord[]> {
     const batch = this.queue;
-    if (batch.length === 0) return [];
+    if (batch.length === 0) {
+      await this.flushing;
+      return [];
+    }
     this.queue = [];
     if (this.sink === undefined) {
       // 没有下游时原样放回（避免丢统计）
       this.queue = [...batch, ...this.queue];
       return [];
     }
+    this.writing.add(batch);
     this.flushing = this.flushing.then(async () => {
       try {
         await this.sink!.write(batch);
@@ -102,6 +113,8 @@ export class MemoryUsageEmitter implements UsageEmitter {
       } catch {
         // 下沉失败：放回队列头部，等待下次重试（可重放）
         this.queue = [...batch, ...this.queue];
+      } finally {
+        this.writing.delete(batch);
       }
     });
     await this.flushing;

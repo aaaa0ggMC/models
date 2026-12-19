@@ -16,9 +16,11 @@
 import { describe, expect, it } from 'vitest';
 import { createGateway } from '../composition-root.js';
 import { MemoryClientSink } from '../gateway-core/pipeline/sink.js';
-import { ScriptedTransport, type ScriptedTransportScript } from '../gateway-core/transport.js';
+import { ScriptedTransport, type ScriptedTransportScript, type Transport } from '../gateway-core/transport.js';
 import type { CanonicalRequestEnvelope, Plugin } from '../ir/index.js';
 import { emptyUsage } from '../ir/index.js';
+import { zeroCost } from '../metering/usage-record.js';
+import type { PricingService } from '../metering/pricing.js';
 
 function openAiChatResponse(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -96,8 +98,8 @@ function firstMessage(body: Record<string, unknown>): Record<string, unknown> {
 }
 
 function runOnce(
-  transport: ScriptedTransport,
-  clientFormat: 'openai.chat' | 'anthropic.messages',
+  transport: Transport,
+  clientFormat: 'openai.chat' | 'anthropic.messages' | 'openai.responses',
   body: unknown,
   path: string,
   plugins: Array<{ plugin: Plugin; config?: unknown }> = [],
@@ -111,11 +113,13 @@ function runOnce(
       targets: [{ access_path: 'mock-anthropic', provider: 'mock', model: 'claude-test-1' }],
     },
   },
+  pricingService?: PricingService,
 ) {
   const gateway = createGateway({
     mode: 'test',
     transport,
     plugins,
+    pricingService,
     routeTable: { aliases },
   });
   const sink = new MemoryClientSink();
@@ -136,6 +140,23 @@ function runOnce(
 }
 
 describe('端到端：OpenAI Chat 客户端 → 同格式上游（fast path）', () => {
+  it('定价服务抛错时只返回一次正常响应，保留用量待补价', async () => {
+    const transport = new ScriptedTransport([{ body: JSON.stringify(openAiChatResponse()) }]);
+    const { gateway, sink, outcome } = runOnce(transport, 'openai.chat', {
+      model: 'gpt-test-1', messages: [{ role: 'user', content: 'hi' }],
+    }, '/v1/chat/completions', [], undefined, { price() { throw new Error('offline'); } });
+    try {
+      expect((await outcome).error).toBeUndefined();
+      expect(JSON.parse(sink.text()).usage.total_tokens).toBe(29);
+      await gateway.usageEmitter.flush();
+      expect(gateway.usageSink!.records).toMatchObject([{
+        status: 'success', cost: { status: 'pending_price' }, usage: { units: { tokens: { total_tokens: 29 } } },
+      }]);
+    } finally {
+      await gateway.shutdown();
+    }
+  });
+
   it('透传原始字节，旁路抽 usage，回程与上游一致', async () => {
     const transport = new ScriptedTransport([{ body: JSON.stringify(openAiChatResponse()) }]);
     const { gateway, sink, outcome } = runOnce(
@@ -434,6 +455,7 @@ describe('端到端：插件短路', () => {
 
     await gateway.usageEmitter.flush();
     expect(gateway.usageSink?.records[0]?.status).toBe('short_circuit');
+    expect(gateway.usageSink?.records[0]?.attempts).toBe(0);
   });
 
   it('full-canonical 请求侧插件禁用 fast path（D-fastpath-2）', async () => {
@@ -561,7 +583,7 @@ describe('端到端：工具调用多轮循环', () => {
       }),
     };
 
-    const { gateway, outcome } = runOnce(
+    const { gateway, outcome, sink } = runOnce(
       transport,
       'openai.chat',
       {
@@ -581,6 +603,15 @@ describe('端到端：工具调用多轮循环', () => {
       },
       '/v1/chat/completions',
       [{ plugin: execPlugin }],
+      undefined,
+      {
+        price({ usage }) {
+          // 每轮都在低价档，合并后再算会错误地落入高价档。
+          const total = (usage.units.tokens?.total_tokens ?? 0) > 30 ? 10 : 1;
+          return { cost: { status: 'priced', cash: zeroCost(), as_api: { ...zeroCost(), input: total, total } },
+            price_snapshot: null };
+        },
+      },
     );
     const out = await outcome;
 
@@ -598,6 +629,12 @@ describe('端到端：工具调用多轮循环', () => {
     await gateway.usageEmitter.flush();
     const rec = gateway.usageSink!.records[0]!;
     expect(rec.agentic_turns).toBeGreaterThanOrEqual(2);
+    expect(rec.attempts).toBe(2);
+    expect(rec.usage.units.tokens?.total_tokens).toBe(57);
+    expect(rec.agentic_usage?.map(t => t.usage.units.tokens?.total_tokens)).toEqual([28, 29]);
+    expect(rec.cost.as_api.total).toBe(2);
+    expect(rec.cost.cash.total).toBe(0);
+    expect(JSON.parse(sink.text()).usage.total_tokens).toBe(29);
     expect(rec.tool_calls.length).toBeGreaterThanOrEqual(1);
     expect(rec.tool_calls[0]!.name).toBe('get_time');
   });
@@ -804,7 +841,7 @@ describe('端到端：工具调用多轮循环', () => {
       {
         status: 200,
         headers: { 'content-type': 'text/event-stream' },
-        chunks: sse.map((s) => Buffer.from(s, 'utf8')),
+        chunks: sse,
       },
     ]);
 
@@ -814,7 +851,7 @@ describe('端到端：工具调用多轮循环', () => {
         name: 'mock-builtin-web',
         version: '1.0.0',
         hooks: ['onToolCall'],
-        tools: [{ name: 'ag_web_search', description: 'web search', parameters: { type: 'object' } }],
+        tools: [{ name: 'ag_web_search', label: 'web', category: 'test', description: 'web search', parameters: { type: 'object' } }],
         order: 10,
       },
       onToolCall: (call) => ({

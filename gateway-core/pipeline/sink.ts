@@ -12,6 +12,8 @@ export interface ClientSink {
   start(status: number, headers: Record<string, string>): void;
   /** 写原始字节（非流式响应体 / 流式 SSE 文本）。 */
   write(chunk: string | Buffer): void;
+  /** HTTP 发送缓冲区已满时暂停读取上游，断开时解除等待。 */
+  drain?(): Promise<void> | undefined;
   /** 写一个 canonical 帧（S8 已转成客户端格式的 SSE 文本）。 */
   writeFrame(frame: StreamFrame): void;
   /** 结束响应。 */

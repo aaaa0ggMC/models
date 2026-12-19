@@ -27,6 +27,8 @@ export interface UpstreamRequest {
   stream: boolean;
   /** 取消信号（客户端断开时级联取消上游）。 */
   signal?: AbortSignal;
+  /** 非流式 send 还会继续读完整 body，单独通知响应头到达。 */
+  onHeaders?: () => void;
 }
 
 export interface UpstreamResponse {
@@ -152,6 +154,7 @@ export class FetchTransport implements Transport {
       throw err;
     }
 
+    req.onHeaders?.();
     if (res.status >= 300 && res.status < 400) {
       detachAbort();
       throw new RedirectNotFollowedError(res.status, res.headers.get('location') ?? undefined);

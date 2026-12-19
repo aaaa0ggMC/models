@@ -63,6 +63,8 @@ export class S7OnStreamChunk implements Stage {
     if (state.canonical_stream !== undefined) {
       const source = state.canonical_stream;
       const out: CanonicalStreamEvent[] = [];
+      const retainContent = needsAggregate ||
+        (deps.config.saveFullMessages === true && ctx.auth.allow_message_persistence !== false);
       state.stream_events = out;
 
       async function* transformLive(): AsyncGenerator<CanonicalStreamEvent> {
@@ -80,12 +82,12 @@ export class S7OnStreamChunk implements Stage {
           }
           const emitted = Array.isArray(result) ? result : [result];
           for (const item of emitted) {
-            out.push(item);
+            if (retainContent || item.type === 'usage' || item.type === 'finish') out.push(item);
             yield item;
           }
         }
-        const lastUsage = [...out].reverse().find((e) => e.type === 'usage');
-        const finish = [...out].reverse().find((e) => e.type === 'finish');
+        const lastUsage = out.findLast(e => e.type === 'usage');
+        const finish = out.findLast(e => e.type === 'finish');
         if (lastUsage !== undefined && lastUsage.type === 'usage') {
           state.usage = lastUsage.usage;
         } else if (

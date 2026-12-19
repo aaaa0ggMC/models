@@ -400,6 +400,7 @@ export async function refreshOAuthToken(
 ): Promise<OAuthSecretPayload> {
   if (payload.provider === 'openai-codex') {
     const res = await fetchImpl(OPENAI_TOKEN_URL, {
+      signal: AbortSignal.timeout(15_000),
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
@@ -409,8 +410,8 @@ export async function refreshOAuthToken(
       }),
     });
     if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      throw new Error(`OpenAI Codex OAuth 刷新失败 (${res.status}): ${text}`);
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`OpenAI Codex OAuth 刷新失败 (${res.status})`);
     }
     const json = (await res.json()) as Record<string, unknown>;
     const access = typeof json['access_token'] === 'string' ? json['access_token'] : '';
@@ -432,6 +433,7 @@ export async function refreshOAuthToken(
   }
 
   const res = await fetchImpl(XAI_TOKEN_URL, {
+    signal: AbortSignal.timeout(15_000),
     method: 'POST',
     headers: {
       accept: 'application/json',
@@ -444,8 +446,8 @@ export async function refreshOAuthToken(
     }),
   });
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`xAI OAuth 刷新失败 (${res.status}): ${text}`);
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`xAI OAuth 刷新失败 (${res.status})`);
   }
   const json = (await res.json()) as Record<string, unknown>;
   const access = typeof json['access_token'] === 'string' ? json['access_token'] : '';

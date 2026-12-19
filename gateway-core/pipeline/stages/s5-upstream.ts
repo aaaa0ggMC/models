@@ -39,7 +39,8 @@
  */
 
 import type { PipelineDeps, PipelineState, Stage } from '../types.js';
-import type { CanonicalError } from '../../../ir/index.js';
+import type { AttemptRecord, CanonicalError } from '../../../ir/index.js';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createCanonicalError, CTX_STATE_KEYS } from '../../../ir/index.js';
 import { RedirectNotFollowedError } from '../../transport.js';
 import { backoffDelayMs, canonicalCodeFromStatus, maybeMarkPromptTooLong } from '../retry.js';
@@ -76,6 +77,8 @@ export class S5Upstream implements Stage {
     for (const attempt of attemptPlan) {
       let currentEncoded = encoded;
       if (attemptIndex > 0) {
+        // 首路的透传资格不能继承到备用渠道，尤其是强制上游 SSE 的 Responses。
+        ctx.disableFastPath('fallback_reencode');
         ctx.route = {
           ...ctx.route,
           provider: attempt.provider,
@@ -86,7 +89,9 @@ export class S5Upstream implements Stage {
         };
         ctx.provider_format = attempt.provider_format;
         const nextAdaptor = deps.adaptors.find(attempt.provider_format, state.modality);
-        if (nextAdaptor !== undefined && state.lazy !== undefined) {
+        if (nextAdaptor === undefined || state.lazy === undefined) {
+          throw createCanonicalError('capability_unsupported', `备用格式 ${attempt.provider_format} 无法编码`, ctx.request_id);
+        } else {
           const baseReq = state.base_canonical ?? state.canonical ?? state.lazy.full();
           const cloned = JSON.parse(JSON.stringify(baseReq)) as typeof baseReq;
           cloned.resolved_model = attempt.model;
@@ -156,16 +161,33 @@ export class S5Upstream implements Stage {
           }
 
           const controller = new AbortController();
-          const deadlineTimer = setTimeout(() => controller.abort(), remaining);
+          const deadlineTimer = setTimeout(() => controller.abort(new DOMException('deadline', 'TimeoutError')), remaining);
+          let streaming = false;
+          let sent: AttemptRecord | undefined;
+          let headerTimer: ReturnType<typeof setTimeout> | undefined;
           const upstreamSignal =
             ctx.abort_signal === undefined
               ? controller.signal
               : AbortSignal.any([controller.signal, ctx.abort_signal]);
           const ttfbStart = deps.clock.now();
           try {
-            const { headers: authHeaders, credential_id } =
-              await deps.credentialResolver.headersFor(attempt.access_path, ctx, credential);
-            const res = await deps.transport.send({
+            const { headers: authHeaders, credential_id } = await untilAbort(
+              deps.credentialResolver.headersFor(attempt.access_path, ctx, credential), upstreamSignal,
+            );
+            upstreamSignal.throwIfAborted();
+            sent = { provider: attempt.provider, model: attempt.model, status: 0, ttfb_ms: 0, total_ms: 0 };
+            state.trace.attempts.push(sent);
+            ctx.state[CTX_STATE_KEYS.ATTEMPT_CREDENTIAL_ID] = credential_id;
+            const onHeaders = () => {
+              if (headerTimer === undefined) return;
+              clearTimeout(headerTimer);
+              headerTimer = undefined;
+              sent!.ttfb_ms = deps.clock.now() - ttfbStart;
+            };
+            headerTimer = setTimeout(() => controller.abort(new DOMException('ttfb', 'TimeoutError')),
+              deps.config.ttfbTimeoutMs);
+            const res = await untilAbort(deps.transport.send({
+              onHeaders,
               method: 'POST',
               base_url: deps.credentialResolver.baseUrlFor(attempt.access_path),
               path: currentEncoded.path ?? state.shallow?.default_path ?? '/v1/chat/completions',
@@ -181,12 +203,15 @@ export class S5Upstream implements Stage {
                 state.shallow?.stream === true ||
                 requiresUpstreamStreamFor(deps.providerProfiles, attempt.access_path),
               signal: upstreamSignal,
-            });
+            }), upstreamSignal);
 
             state.upstream = res;
             state.upstream_status = res.status;
-            state.ttfb_ms = deps.clock.now() - ttfbStart;
-            ctx.state[CTX_STATE_KEYS.ATTEMPT_CREDENTIAL_ID] = credential_id;
+            onHeaders();
+            state.ttfb_ms = sent.ttfb_ms;
+            sent.status = res.status;
+            sent.total_ms = deps.clock.now() - ttfbStart;
+            upstreamSignal.throwIfAborted();
             deps.routingTelemetry?.recordUpstreamHeaders(attempt.provider, res.headers);
             ctx.recordStage(
               this.id,
@@ -200,9 +225,15 @@ export class S5Upstream implements Stage {
             });
 
             if (res.status >= 200 && res.status < 300) {
-              // 健康旁路：成功即清失败计数（可能顺带恢复一个被自动禁用的渠道）。
-              // 旁路不得影响主链路——实现在 admin/service.ts，自己吞一切错误。
-              deps.providerHealth?.recordSuccess(attempt.provider);
+              if (res.chunks !== undefined) {
+                streaming = true;
+                const record = sent;
+                state.upstream = { ...res, chunks: timedStream(res.chunks, upstreamSignal, controller,
+                  deps.config.streamIdleTimeoutMs, () => {
+                  clearTimeout(deadlineTimer);
+                  record.total_ms = deps.clock.now() - ttfbStart;
+                }) };
+              }
               deps.metrics.increment('pipeline.stage', 1, { stage: this.id, result: 'ok' });
               return;
             }
@@ -210,10 +241,10 @@ export class S5Upstream implements Stage {
             // OAuth access_token 被服务端提前吊销（如套餐升级 Plus→Pro 触发 401 token_expired）：
             // 先尝试用 refresh_token 强制刷新一次并立即重试，避免误判凭据失效或禁用渠道。
             if (res.status === 401 && !oauthRefreshed) {
-              const refreshed = await deps.credentialResolver.forceRefreshOAuth?.(
-                attempt.access_path,
-                credential_id,
-              );
+              sent.error = canonicalCodeFromStatus(res.status);
+              const refreshed = await untilAbort(Promise.resolve(
+                deps.credentialResolver.forceRefreshOAuth?.(attempt.access_path, credential_id),
+              ), upstreamSignal);
               if (refreshed) {
                 oauthRefreshed = true;
                 deps.logger.info('S5 OAuth 401 refreshed, retrying once', {
@@ -228,6 +259,7 @@ export class S5Upstream implements Stage {
             // 非 2xx：读错误体，映射成 canonical 错误
             const bodyText = res.body?.toString('utf8') ?? '';
             lastError = this.mapUpstreamError(res.status, bodyText, ctx.request_id);
+            sent.error = lastError.code;
             deps.logger.warn('S5 upstream non-2xx', {
               request_id: ctx.request_id,
               access_path: attempt.access_path,
@@ -276,9 +308,11 @@ export class S5Upstream implements Stage {
               break;
             }
             if (res.status === 429 || res.status >= 500) {
-              if (retries < deps.config.maxRetries) {
+              const wait = Math.max(backoffDelayMs(retries, deps.config.retryBaseDelayMs),
+                retryAfterMs(res.headers['retry-after'] ?? res.headers['Retry-After'], deps.clock.now()));
+              if (retries < deps.config.maxRetries && wait < ctx.remainingBudgetMs(deps.clock.now())) {
                 retries += 1;
-                await sleep(backoffDelayMs(retries - 1, deps.config.retryBaseDelayMs));
+                await delay(wait, undefined, { signal: upstreamSignal });
                 continue;
               }
               perCredential.push(String(res.status));
@@ -289,6 +323,15 @@ export class S5Upstream implements Stage {
             }
             throw lastError;
           } catch (err) {
+            clearTimeout(headerTimer);
+            if (sent && sent.status === 0) {
+              sent.total_ms = deps.clock.now() - ttfbStart;
+              sent.error = 'provider_unavailable';
+            }
+            if (controller.signal.aborted && !ctx.abort_signal?.aborted) {
+              const message = controller.signal.reason?.message === 'ttfb' ? '上游首字节超时' : '整体 deadline 已用尽';
+              throw createCanonicalError('upstream_timeout', message, ctx.request_id);
+            }
             if (ctx.abort_signal?.aborted) {
               deps.logger.warn('S5 upstream aborted by client', {
                 request_id: ctx.request_id,
@@ -327,14 +370,20 @@ export class S5Upstream implements Stage {
               access_path: attempt.access_path,
               kind: 'transport',
             });
-            if (retries < deps.config.maxRetries) {
+            const wait = backoffDelayMs(retries, deps.config.retryBaseDelayMs);
+            if (retries < deps.config.maxRetries && wait < ctx.remainingBudgetMs(deps.clock.now())) {
               retries += 1;
-              await sleep(backoffDelayMs(retries - 1, deps.config.retryBaseDelayMs));
+              await delay(wait, undefined, { signal: upstreamSignal }).catch(() => {
+                if (ctx.abort_signal?.aborted) throw createCanonicalError('upstream_error',
+                  '客户端已断开连接', ctx.request_id, { http_status: 499, retryable: false });
+                throw createCanonicalError('upstream_timeout', '整体 deadline 已用尽', ctx.request_id);
+              });
               continue;
             }
             break;
           } finally {
-            clearTimeout(deadlineTimer);
+            clearTimeout(headerTimer);
+            if (!streaming) clearTimeout(deadlineTimer);
           }
         }
 
@@ -484,6 +533,48 @@ function isCanonicalError(err: unknown): err is CanonicalError {
   );
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
+/** 自定义 transport 可能忽略 signal。每次等待结束都摘掉监听器，长流不累积回调。 */
+function untilAbort<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) abort();
+    pending.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
+}
+
+function retryAfterMs(value: string | undefined, now: number): number {
+  if (!value) return 0;
+  if (/^\d+(\.\d+)?$/.test(value.trim())) return Math.ceil(Number(value) * 1000);
+  return Math.max(0, Date.parse(value) - now) || 0;
+}
+
+/** send() 只等到响应头。到迭代器完成或被取消为止，deadline 都有效。 */
+async function* timedStream(
+  chunks: AsyncIterable<Buffer>, signal: AbortSignal, controller: AbortController,
+  idleMs: number, done: () => void,
+) {
+  const iterator = chunks[Symbol.asyncIterator]();
+  const idle = () => controller.abort(new DOMException('idle', 'TimeoutError'));
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      const timer = setTimeout(idle, idleMs);
+      let next: IteratorResult<Buffer>;
+      try {
+        next = await untilAbort(iterator.next(), signal);
+      } finally {
+        clearTimeout(timer);
+      }
+      if (next.done) return;
+      yield next.value;
+    }
+  } catch (err) {
+    signal.throwIfAborted();
+    throw err;
+  } finally {
+    done();
+    // 若上游卡在 next()，return() 也可能一直排队，不应阻塞错误响应。
+    void iterator.return?.().catch(() => {});
+  }
 }

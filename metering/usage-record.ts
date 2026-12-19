@@ -119,6 +119,15 @@ export interface UsageRecord {
   total_ms: number;
   tool_calls: ToolCallUsage[];
   agentic_turns: number;
+  /** 多轮费用的对账依据，顶层 usage / cost 已汇总，不要再相加。 */
+  agentic_usage?: Array<{
+    provider: string;
+    model: string;
+    access_path: string;
+    credential_id?: string;
+    usage: CanonicalUsage;
+    pricing?: import('./pricing.js').PricingResult;
+  }>;
   builtin_tool_usage: BuiltinToolUsage[];
   compaction?: { removed_tokens: number; kept_tokens: number; cost_tokens?: number };
   control_plane_cost?: ControlPlaneCost;

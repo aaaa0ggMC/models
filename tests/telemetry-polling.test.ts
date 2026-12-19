@@ -1,4 +1,9 @@
 import { expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createUsageRecord } from '../metering/usage-record.js';
+import { createKeyUsageAggregator } from '../http/credit-endpoint.js';
 import { createGateway, createTelemetryPolling } from '../composition-root.js';
 import { SqliteUsageStore } from '../metering/sqlite-sink.js';
 import { Keystore, PassphraseKekSource } from '../storage/keystore.js';
@@ -55,6 +60,33 @@ it('evicts deleted provider data even when routing presets still exist', async (
     expect(gw.routingTelemetry.snapshotFor(id).balance_supported).toBeUndefined();
   } finally {
     await gw.shutdown();
+  }
+});
+
+it('旧槽排水提交后，新槽预算与 SQLite 明细保持一致', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'usage-drain-'));
+  const file = join(dir, 'usage.db');
+  const old = new SqliteUsageStore(file);
+  const next = new SqliteUsageStore(file);
+  try {
+    const agg = createKeyUsageAggregator({ usageReader: {
+      list: (from, to) => next.listSummary(from, to), getRevision: () => next.getRevision(),
+    } });
+    const record = createUsageRecord({
+      request_id: 'old', ts: 1000, auth: { key_id: 'test' }, provider: 'mock', model: 'test',
+      client_format: 'openai.chat', provider_format: 'openai.chat', fast_path: false,
+      attempts: 1, stream: false, ttfb_ms: 1, total_ms: 2, status: 'success',
+    });
+    record.cost.cash.total = 1;
+    expect(agg.getTotals('test').total_requests).toBe(0);
+    await old.write([record]);
+    expect(agg.getTotals('test').used_micros).toBe(1_000_000);
+    await next.write([{ ...record, request_id: 'new' }]);
+    expect(agg.getTotals('test')).toMatchObject({ total_requests: next.count(), used_micros: 2_000_000 });
+  } finally {
+    old.close();
+    next.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

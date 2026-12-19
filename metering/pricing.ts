@@ -874,6 +874,8 @@ export function backfillCost(
   now: number,
   opts?: BackfillCostOptions,
 ): UsageRecord {
+  // 分轮价格、用量档位和凭据可能不同，禁止按末轮模型对总量重新定价。
+  if (record.agentic_usage !== undefined) return record;
   if (record.price_snapshot != null && record.cost.status !== 'pending_price') {
     return record;
   }

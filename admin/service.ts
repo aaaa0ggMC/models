@@ -191,6 +191,8 @@ export interface UsageRecordSource {
     toTs: number,
   ): Array<{
     request_id: string;
+    attempts?: number;
+    agentic_usage?: import('../metering/usage-record.js').UsageRecord['agentic_usage'];
     ts: number;
     provider: string;
     model: string;

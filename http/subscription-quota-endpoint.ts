@@ -23,6 +23,7 @@ export interface SubscriptionQuotaHttpResult {
 }
 
 export interface SubscriptionQuotaQuery {
+  allowedProviders?: readonly string[];
   provider?: string;
   model?: string;
   refresh?: boolean;
@@ -96,7 +97,9 @@ function normalizeWindow(
   win: SubscriptionWindowQuota | undefined,
   nowMs: number,
 ): SubscriptionQuotaWindowView | undefined {
-  if (win === undefined) return undefined;
+  if (win === undefined || (win.used_percent === undefined && win.limit_usd === undefined &&
+      win.used_usd === undefined && win.limit_window_seconds === undefined &&
+      win.reset_at === undefined && win.reset_after_seconds === undefined)) return undefined;
   const used =
     typeof win.used_percent === 'number' && Number.isFinite(win.used_percent)
       ? Math.round(win.used_percent * 100) / 100
@@ -243,14 +246,25 @@ export function createSubscriptionQuotaEndpoint(
     async getQuota(query: SubscriptionQuotaQuery): Promise<SubscriptionQuotaHttpResult> {
       const nowMs = clock.now();
       const targetProvider = await resolveTargetProvider(query);
+      const allowed = query.allowedProviders?.length ? new Set(query.allowedProviders) : undefined;
+      if (allowed && targetProvider !== undefined && !allowed.has(targetProvider)) {
+        return {
+          status: 403,
+          headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
+          body: JSON.stringify({ error: { code: 'auth_failed', message: '无权查看此渠道额度' } }),
+        };
+      }
+      const providerIds = new Set((deps.knownProviders?.() ?? []).filter(id => !allowed || allowed.has(id)));
 
       if (query.refresh === true && deps.refreshTelemetry !== undefined) {
-        const key = targetProvider ?? '*';
-        const last = lastRefreshByTarget.get(key) ?? 0;
-        if (nowMs - last >= cooldownMs) {
+        const targets = allowed && targetProvider === undefined ? providerIds : [targetProvider];
+        for (const target of targets) {
+          const key = target ?? '*';
+          const last = lastRefreshByTarget.get(key);
+          if (last !== undefined && nowMs - last < cooldownMs) continue;
           lastRefreshByTarget.set(key, nowMs);
           try {
-            await deps.refreshTelemetry(targetProvider);
+            await deps.refreshTelemetry(target);
           } catch {
             // 刷新失败时退回已有快照，不报错打断调用方
           }
@@ -258,8 +272,6 @@ export function createSubscriptionQuotaEndpoint(
       }
 
       const afterMs = clock.now();
-      const providerIds = new Set<string>(deps.knownProviders?.() ?? []);
-      if (targetProvider !== undefined) providerIds.add(targetProvider);
 
       if (targetProvider !== undefined) {
         const snap = deps.telemetry.snapshotFor(targetProvider);
@@ -283,8 +295,9 @@ export function createSubscriptionQuotaEndpoint(
       }
 
       const providers: Record<string, ProviderSubscriptionQuotaView> = {};
+      const snapshots = deps.telemetry.allSnapshots([...providerIds]);
       for (const pid of providerIds) {
-        providers[pid] = buildProviderQuotaView(pid, deps.telemetry.snapshotFor(pid), afterMs);
+        providers[pid] = buildProviderQuotaView(pid, snapshots[pid], afterMs);
       }
 
       return {

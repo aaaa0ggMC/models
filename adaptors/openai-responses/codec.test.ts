@@ -605,9 +605,9 @@ describe('openai.responses 响应归一', () => {
     expect(codec.extractUsage(null).units.tokens).toBeUndefined();
   });
 
-  it('finish_reason 归一：completed → stop，原文进 raw 供回写', () => {
+  it('completed 含函数调用 → tool_use，原文进 raw 供回写', () => {
     const res = codec.decodeResponse(readJson('response.tools.json'), ctx);
-    expect(res.finish_reason).toBe('stop');
+    expect(res.finish_reason).toBe('tool_use');
     expect(res.raw.finish_reason_provider).toBe('completed');
     const out = codec.encodeResponse(res, ctx) as { status: string };
     expect(out.status).toBe('completed');
@@ -811,7 +811,7 @@ describe('openai.responses 流式', () => {
       finish_reason: string;
       usage?: { units: { tokens?: unknown } };
     };
-    expect(data.finish_reason).toBe('stop');
+    expect(data.finish_reason).toBe('tool_use');
     expect(data.usage?.units.tokens).toBeDefined();
   });
 
@@ -833,12 +833,12 @@ describe('openai.responses 流式', () => {
     ]);
   });
 
-  it('F5. 残缺流（没有终事件）补一个 end 帧，客户端不会永远等不到结束', async () => {
+  it('F5. 残缺流报告失败，不伪造正常结束', async () => {
     const truncated = sseText.split('event: response.completed')[0] ?? '';
     const frames = await collect(codec.decodeStream(parseSse(truncated), ctx));
     const end = frames.find((f) => f.event === 'end');
-    expect(end).toBeDefined();
-    expect((end?.data as { finish_reason: string }).finish_reason).toBe('stop');
+    expect(end).toBeUndefined();
+    expect(frames.at(-1)).toMatchObject({ event: 'error', data: { fatal: true } });
   });
 
   it('F6. response.failed 是 HTTP 200 的事件 → error{fatal:true}，不是成功（42 §4.5 末行）', async () => {

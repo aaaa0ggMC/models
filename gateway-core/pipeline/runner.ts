@@ -21,6 +21,7 @@ import type {
 } from '../../ir/index.js';
 import {
   IR_VERSION,
+  asChatPayload,
   createCanonicalError,
   createRequestTrace,
   emptyUsage,
@@ -39,7 +40,7 @@ import { S6ProviderDecode } from './stages/s6-provider-decode.js';
 import { S7OnStreamChunk, aggregateEvents } from './stages/s7-on-stream-chunk.js';
 import { S8ClientEncode, eventToFrame, serializeWireEvent } from './stages/s8-client-encode.js';
 import { S9OnResponse } from './stages/s9-on-response.js';
-import { S10UsageEmitter } from './stages/s10-usage-emitter.js';
+import { S10UsageEmitter, estimateTextOf } from './stages/s10-usage-emitter.js';
 import type {
   PipelineDeps,
   PipelineInput,
@@ -252,6 +253,7 @@ export class PipelineRunner {
       // 非流式下中间轮次的应答不写给客户端；流式下则实时转发思考与正文增量，
       // 工具调用由网关在后台循环执行，最后一轮结束后补发 usage 与 finish 帧。
       const maxTurns = state.canonical.gateway?.max_turns ?? deps.config.maxTurns;
+      const primaryRoute = ctx.route;
       const streamingLoop = state.shallow?.stream === true;
       const clientAdaptor = state.clientAdaptor;
       let loopStreamStarted = false;
@@ -299,6 +301,7 @@ export class PipelineRunner {
           for await (const wire of clientAdaptor.encodeStream(frames, ctx)) {
             if (deps.sink.closed) break;
             deps.sink.write(serializeWireEvent(wire));
+            await deps.sink.drain?.();
           }
         })().catch((err) => {
           loopEncoderError = err;
@@ -361,10 +364,25 @@ export class PipelineRunner {
                 ? { canHandleCall: (c) => pluginToolNames.has(c.name) }
                 : {}),
             runTurn: async (req) => {
+              // 上一轮可能切过渠道。S4 必须与本轮 attempt_plan[0] 的协议和凭据一致。
+              ctx.route = primaryRoute;
+              ctx.provider_format = primaryRoute.provider_format;
+              const base = state.base_canonical;
+              const baseChat = base && asChatPayload(base);
+              const chat = asChatPayload(req);
               const turnState: PipelineState = {
                 ...state,
+                // 回退时重用未应用主路参数的基线，但保留本轮工具历史。
+                base_canonical: base && baseChat && chat
+                  ? { ...base, payload: { ...baseChat, messages: chat.messages } }
+                  : base,
                 canonical: req,
                 canonical_override: req,
+                usage: undefined,
+                finish_reason: undefined,
+                final_response: undefined,
+                diagnostics: [],
+                dropped_capabilities: [],
                 response: undefined,
                 stream_events: undefined,
                 canonical_stream: undefined,
@@ -411,14 +429,27 @@ export class PipelineRunner {
                   (turnState.response.finish_reason as PipelineState['finish_reason']);
               }
               // 把这一轮的产物合并回主 state（S8/S9/S10 只跑一次）
-              state.turns = turnState.turns;
+              if (deps.sink.closed || ctx.abort_signal?.aborted) {
+                throw createCanonicalError('upstream_error', '客户端已断开连接，中止工具循环', ctx.request_id,
+                  { http_status: 499, retryable: false });
+              }
+              deps.providerHealth?.recordSuccess(ctx.route.provider);
+              const usage = turnState.usage ?? emptyUsage('provider');
+              (state.turn_usages ??= []).push({
+                provider: ctx.route.provider,
+                model: ctx.route.model,
+                access_path: ctx.route.access_path,
+                credential_id: ctx.state[CTX_STATE_KEYS.ATTEMPT_CREDENTIAL_ID] as string | undefined,
+                usage,
+                estimateText: usage.units.tokens === undefined ? estimateTextOf(turnState) : undefined,
+              });
+              state.turns = state.turn_usages.length;
               state.usage = turnState.usage;
               state.response = turnState.response;
               state.finish_reason = turnState.finish_reason;
               state.stream_events = turnState.stream_events;
               state.aggregated = turnState.aggregated;
               state.final_response = turnState.final_response;
-              state.upstream_chunks = turnState.upstream_chunks;
               state.upstream = turnState.upstream;
               state.upstream_status = turnState.upstream_status;
               state.ttfb_ms = turnState.ttfb_ms;
@@ -503,6 +534,11 @@ export class PipelineRunner {
     for (const id of ['S4', 'S5', 'S6', 'S7', 'S8']) {
       await run(id);
     }
+    if (state.shallow?.stream && (deps.sink.closed || ctx.abort_signal?.aborted)) {
+      throw createCanonicalError('upstream_error', '客户端已断开连接，中止上游流', ctx.request_id,
+        { http_status: 499, retryable: false });
+    }
+    if (!deps.sink.closed) deps.providerHealth?.recordSuccess(ctx.route.provider);
 
     // ---- S9 / S10（整个请求只跑一次）----
     await run('S9');
@@ -675,12 +711,12 @@ export class PipelineRunner {
     state.trace.warnings = ctx.warnings;
     state.trace.stages = ctx.metrics;
     return {
-      status: state.upstream_status ?? 200,
+      status: state.client_bytes?.status ?? state.upstream_status ?? 200,
       fast_path: ctx.fast_path,
       materialized: state.materialized,
       trace: state.trace,
       usage: state.usage,
-      short_circuit: state.short_circuit_response !== undefined,
+      short_circuit: state.short_circuit_response !== undefined || state.short_circuit_error !== undefined,
       turns: state.turns,
       ...(state.error === undefined ? {} : { error: state.error }),
     };
@@ -696,6 +732,12 @@ export class PipelineRunner {
     const canonical = toCanonicalError(err, ctx.request_id);
     state.error = canonical;
     state.status = 'error';
+    state.finish_reason = 'error';
+    const last = state.trace.attempts.at(-1);
+    if (last && last.status >= 200 && last.status < 300 && canonical.http_status !== 499 &&
+        (canonical.code === 'upstream_error' || canonical.code === 'upstream_timeout')) {
+      deps.providerHealth?.recordFailure(last.provider, canonical.http_status);
+    }
 
     // 记录失败日志：尤其是 internal_error 与流式半途中断，避免 journald 中完全无迹可寻
     if (canonical.code === 'internal_error' || canonical.http_status >= 500 || state.bytes_written) {
@@ -721,7 +763,8 @@ export class PipelineRunner {
     // 暂存的那份必须作废——否则「客户端拿到错误、缓冲里还躺着一份成功响应」。
     state.client_bytes = undefined;
 
-    if (!state.bytes_written) {
+    const responseStatus = state.bytes_written ? 200 : canonical.http_status;
+    if (!state.bytes_written && !deps.sink.closed) {
       // 首字节前：可以直接返回非 2xx
       const clientAdaptor = state.clientAdaptor;
       const body =
@@ -792,7 +835,7 @@ export class PipelineRunner {
     deps.metrics.increment('pipeline.error', 1, { code: canonical.code });
 
     return {
-      status: state.bytes_written && state.upstream_status === 200 ? 200 : canonical.http_status,
+      status: responseStatus,
       fast_path: ctx.fast_path,
       materialized: state.materialized,
       trace: state.trace,

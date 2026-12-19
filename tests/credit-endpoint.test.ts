@@ -58,6 +58,20 @@ async function virtualClient(budget?: number) {
 }
 
 describe('GET /v1/credit', () => {
+  it('计入已完成但未写入的请求，提交与队列重叠时也只扣一次', () => {
+    const row = { ...usage('a', 0, 0.75), request_id: 'r1' };
+    const rows: CreditUsageRecordLike[] = [];
+    const pending = [row];
+    const agg = createKeyUsageAggregator({
+      usageReader: { list: () => rows, getRevision: () => rows.length }, pending: () => pending,
+    });
+    expect(agg.getUsedMicros('a')).toBe(750_000);
+    rows.push(row);
+    expect(agg.getUsedMicros('a')).toBe(750_000);
+    pending.pop();
+    expect(agg.getUsedMicros('a')).toBe(750_000);
+  });
+
   it('reports only the authenticated key’s usage and public budget fields', async () => {
     const { request, id } = await virtualClient(10_000_000);
     const result = await request('/v1/credit?key_id=other');

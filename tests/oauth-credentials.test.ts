@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   exchangeOpenRouterPkce,
   parseOAuthSecret,
@@ -19,6 +19,39 @@ function fakeCtx(): RequestContext {
 }
 
 describe('OAuth 凭据与解析器', () => {
+  it.each(['env', 'vault'] as const)('OAuth %s 并发刷新一次，轮换后读取新值', async location => {
+    const initial = serializeOAuthSecret({ kind: 'oauth', provider: 'openai-codex',
+      access_token: 'fake-expired', refresh_token: 'fake-refresh', expires_at: 0 });
+    const env = { TEST: initial };
+    const resolver = new EnvCredentialResolver([], undefined, env, {}, { autoRegisterEnv: false });
+    const path = 'openai-codex.openai-responses';
+    resolver.registerCredential({ id: 'test', name: 'test', access_path: path, model_namespace: 'test',
+      type: 'oauth_device_code', health: { status: 'unknown', last_checked: 0 }, enabled: true, priority: 1,
+      storage: location === 'env' ? { location, ref: 'TEST', encrypted: false } : { location, ref: 'test', encrypted: true },
+    }, location === 'vault' ? initial : undefined);
+    const persist = vi.fn(async () => {}).mockRejectedValueOnce(new Error('transient'));
+    resolver.setOnSecretRefreshed(persist);
+    const warn = vi.spyOn(process, 'emitWarning').mockImplementation(() => {});
+    const refresh = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      expect(init?.signal).toBeInstanceOf(AbortSignal);
+      return Response.json({ access_token: 'fake-current', refresh_token: 'fake-next', expires_in: 3600 });
+    });
+    try {
+      const read = async () => (await resolver.headersFor(path, fakeCtx())).headers['authorization'];
+      expect(await Promise.all([read(), read()])).toEqual(['Bearer fake-current', 'Bearer fake-current']);
+      expect(await read()).toBe('Bearer fake-current');
+      expect(refresh).toHaveBeenCalledTimes(1);
+      expect(persist).toHaveBeenCalledTimes(location === 'vault' ? 2 : 0);
+      if (location === 'env') {
+        env.TEST = 'fake-new-config';
+        expect(await read()).toBe('Bearer fake-new-config');
+      }
+    } finally {
+      warn.mockRestore();
+      refresh.mockRestore();
+    }
+  });
+
   it('OpenAI Codex Device Code 流程：启动、轮询、换取 token 并解析 chatgpt_account_id', async () => {
     const fakeJwtPayload = Buffer.from(
       JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'acct_test_123' } }),
@@ -146,7 +179,7 @@ describe('OAuth 凭据与解析器', () => {
         name: 'codex-1',
         access_path: 'openai-codex.openai-responses',
         model_namespace: 'openai-codex',
-        health: { status: 'healthy' },
+        health: { status: 'ok', last_checked: 0 },
         type: 'oauth_device_code',
         storage: { location: 'vault', ref: 'cred:cred-codex-1', encrypted: true },
         enabled: true,
@@ -255,8 +288,10 @@ describe('OAuth 凭据与解析器', () => {
     const { aggregateStreamEventsToResponse } = await import(
       '../gateway-core/pipeline/stages/s6-provider-decode.js'
     );
-    const { emptyUsage } = await import('../ir/index.js');
-    const usage = { ...emptyUsage('provider'), units: { tokens: { input: 10, output: 5 } } };
+    const { emptyUsage, zeroTokenUsage } = await import('../ir/index.js');
+    const usage = { ...emptyUsage('provider'), units: { tokens: {
+      ...zeroTokenUsage(), input_tokens: 10, output_tokens: 5, total_tokens: 15,
+    } } };
     const env = aggregateStreamEventsToResponse(
       [
         { type: 'start', message: { model: 'gpt-6-luna', role: 'assistant' } },
@@ -271,7 +306,7 @@ describe('OAuth 凭据与解析器', () => {
     );
     expect(env.kind).toBe('chat');
     expect(env.finish_reason).toBe('stop');
-    expect(env.usage.units.tokens).toEqual({ input: 10, output: 5 });
+    expect(env.usage.units.tokens).toEqual(usage.units.tokens);
     const chatPayload = env.payload as { model?: string; message: { parts: unknown[] } };
     expect(chatPayload.model).toBe('gpt-6-luna');
     expect(chatPayload.message.parts).toEqual([{ type: 'text', text: 'CODEX_OK' }]);
@@ -340,8 +375,9 @@ describe('OAuth 凭据与解析器', () => {
     expect(isIpAllowed('127.0.0.1', ['127.0.0.1'])).toBe(true);
     expect(isIpAllowed('::ffff:127.0.0.1', ['127.0.0.1'])).toBe(true);
     expect(isIpAllowed('::1', ['127.0.0.1', '::1'])).toBe(true);
-    expect(isIpAllowed('10.114.51.68', ['10.0.0.0/8'])).toBe(true);
-    expect(isIpAllowed('192.168.1.5', ['10.0.0.0/8', '127.0.0.1'])).toBe(false);
+    // RFC 5737 TEST-NET addresses only.
+    expect(isIpAllowed('192.0.2.68', ['192.0.2.0/24'])).toBe(true);
+    expect(isIpAllowed('198.51.100.5', ['192.0.2.0/24', '127.0.0.1'])).toBe(false);
     expect(isIpAllowed(undefined, ['127.0.0.1'])).toBe(false);
   });
 });

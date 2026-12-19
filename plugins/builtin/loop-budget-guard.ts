@@ -18,7 +18,7 @@ import type {
   Plugin,
   RequestContext,
 } from '../../ir/index.js';
-import { asChatPayload, messageText } from '../../ir/index.js';
+import { asChatPayload } from '../../ir/index.js';
 import { COMMON_SCOPE_SCHEMA_PROPERTIES, readNum } from './shared.js';
 
 export interface LoopBudgetGuardConfig {
@@ -190,17 +190,13 @@ export function createLoopBudgetGuardPlugin(): Plugin {
 
       // 2. Agent 死循环重复请求检测
       if (cfg.max_identical_requests > 0 && payload.messages.length > 0) {
-        const lastMsg = payload.messages[payload.messages.length - 1]!;
-        const lastText = messageText(lastMsg) || JSON.stringify(lastMsg.parts).slice(0, 512);
+        // 只保留摘要。相同的末句（如 Continue）不足以判定两个任务相同。
         const fp = createHash('sha256')
-          .update(`${keyId}|${model}|${payload.messages.length}|${lastMsg.role}|${lastText.slice(0, 1024)}`)
+          .update(JSON.stringify([keyId, model, ctx.route?.session_key, payload.system, payload.messages, payload.tools]))
           .digest('hex')
           .slice(0, 20);
         const cutoff = now - cfg.loop_window_sec * 1000;
         const hits = (loopWindows.get(fp) ?? []).filter((ts) => ts > cutoff);
-        hits.push(now);
-        loopWindows.set(fp, hits);
-
         // 定期防泄漏：超过 2000 条指纹时清掉过期键
         if (loopWindows.size > 2000) {
           for (const [k, v] of loopWindows.entries()) {
@@ -208,21 +204,25 @@ export function createLoopBudgetGuardPlugin(): Plugin {
           }
         }
 
-        if (hits.length > cfg.max_identical_requests) {
+        if (hits.length >= cfg.max_identical_requests) {
           loopBlocks += 1;
+          // 不让客户端自动重试无限延长冷却。
+          const wait = Math.ceil((hits[0]! - cutoff) / 1000);
           return {
             short_circuit: true,
             reason: `agent loop detected (${hits.length} identical requests in ${cfg.loop_window_sec}s)`,
             http_status: 429,
             error: {
               code: 'rate_limited',
-              message: `检测到疑似死循环：${cfg.loop_window_sec} 秒内重复发送相同请求超过 ${cfg.max_identical_requests} 次，已自动熔断。`,
+              message: `检测到疑似死循环：${cfg.loop_window_sec} 秒内重复发送相同请求超过 ${cfg.max_identical_requests} 次，请停止自动重试，至少等待 ${wait} 秒。`,
               http_status: 429,
               retryable: false,
               request_id: ctx.request_id,
             },
           };
         }
+        hits.push(now);
+        loopWindows.set(fp, hits);
       }
 
       // 3. 输入字符上限

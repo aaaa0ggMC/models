@@ -362,6 +362,7 @@ interface StreamFoldState {
   warnings: string[];
   /** 是否已经见过终事件（`response.completed` / `.incomplete` / `.failed`）。 */
   terminalSeen: boolean;
+  hasFunctionCall: boolean;
   onUsage: (u: CanonicalUsage) => void;
 }
 
@@ -1681,7 +1682,8 @@ export class OpenAIResponsesCodec implements Adaptor {
       kind: MODALITY,
       request_id: str(obj['id']) ?? ctx.request_id,
       usage,
-      finish_reason: normalized,
+      finish_reason: normalized === 'stop' && parts.some((p) => p.type === 'tool_use')
+        ? 'tool_use' : normalized,
       payload: responsePayload,
       raw: {
         source_provider: PROVIDER_NAME,
@@ -2129,6 +2131,7 @@ export class OpenAIResponsesCodec implements Adaptor {
       openParts: new Map(),
       warnings: [],
       terminalSeen: false,
+      hasFunctionCall: false,
       onUsage: () => {},
     };
 
@@ -2138,18 +2141,16 @@ export class OpenAIResponsesCodec implements Adaptor {
       const type = str(ev.payload['type']) ?? ev.name;
       if (type === undefined) continue;
       yield* this.foldEvent(type, ev.payload, ctx, state);
+      if (state.terminalSeen) return;
     }
 
-    // 流结束：给还没收尾的 part 补 part.end（20 §S6：part.end 带完整 part）
-    yield* this.flushOpenParts(ctx, state.openParts, undefined);
-
-    if (state.terminalSeen) return;
-    // 残缺流（没有终事件）：补一个终止帧，避免客户端永远等不到结束
-    // （anthropic adaptor 的 message_stop 分支同款立场）。
-    state.warnings.push('stream_missing_terminal_event');
-    yield this.makeFrame('end', ctx, {
-      finish_reason: 'stop',
-      output: { [RAW_FINISH_REASON_KEY]: 'completed', warnings: state.warnings },
+    // EOF 不是 completed，更不能把截断的参数封装成完整工具调用。
+    yield this.makeFrame('error', ctx, {
+      error: createCanonicalError('upstream_error', 'Responses 流缺少终事件', ctx.request_id, {
+        origin: 'upstream', http_status: 502, retryable: false,
+        provider_code: 'stream_missing_terminal_event',
+      }),
+      fatal: true,
     });
   }
 
@@ -2161,8 +2162,9 @@ export class OpenAIResponsesCodec implements Adaptor {
     state: StreamFoldState,
   ): Generator<StreamFrame> {
     const response = asRecord(payload['response']);
-    const outputIndex = num(payload['output_index']) ?? 0;
-    const itemId = str(payload['item_id']);
+    const itemId = str(payload['item_id']) ?? str(asRecord(payload['item'])?.['id']);
+    const outputIndex = num(payload['output_index']) ??
+      (itemId === undefined ? undefined : state.indexByItemId.get(itemId)) ?? 0;
 
     switch (type) {
       case 'response.created': {
@@ -2191,6 +2193,7 @@ export class OpenAIResponsesCodec implements Adaptor {
           ...(itemId === undefined ? {} : { itemId }),
         };
         if (itemType === 'function_call') {
+          state.hasFunctionCall = true;
           open.kind = 'tool_use';
           open.name = str(item['name']) ?? '';
           const callId = str(item['call_id']);
@@ -2400,6 +2403,17 @@ export class OpenAIResponsesCodec implements Adaptor {
       case 'response.incomplete': {
         state.terminalSeen = true;
         const status = type === 'response.completed' ? 'completed' : 'incomplete';
+        if (status === 'incomplete' && state.hasFunctionCall) {
+          // 已发出的参数片段不可撤回，必须以失败终止，禁止网关执行半条调用。
+          yield this.makeFrame('error', ctx, {
+            error: createCanonicalError('upstream_error', 'Responses 工具调用未完成', ctx.request_id, {
+              origin: 'upstream', http_status: 502, retryable: false,
+              provider_code: 'incomplete_function_call',
+            }),
+            fatal: true,
+          });
+          return;
+        }
         yield* this.flushOpenParts(ctx, state.openParts, response);
         const hasUsage = response !== undefined && response['usage'] !== undefined;
         const usage = hasUsage ? this.buildUsage(response?.['usage'], state.warnings) : undefined;
@@ -2407,7 +2421,7 @@ export class OpenAIResponsesCodec implements Adaptor {
         // 42 §4.5：usage 在前、end 在末；**没有 `data: [DONE]`**
         if (usage !== undefined) yield this.makeFrame('usage', ctx, { usage });
         yield this.makeFrame('end', ctx, {
-          finish_reason: this.normalizeFinishReason({
+          finish_reason: status === 'completed' && state.hasFunctionCall ? 'tool_use' : this.normalizeFinishReason({
             status,
             ...(asRecord(response?.['incomplete_details']) === undefined
               ? {}
@@ -2419,17 +2433,17 @@ export class OpenAIResponsesCodec implements Adaptor {
         return;
       }
 
+      case 'error':
       case 'response.failed': {
         state.terminalSeen = true;
-        yield* this.flushOpenParts(ctx, state.openParts, response);
         // 42 §4.5 末行：`response.failed` 是 **HTTP 200** 的事件，不能按状态码当成功。
-        const error = asRecord(response?.['error']);
-        const code = error === undefined ? undefined : str(error['code']);
-        const message =
-          (error === undefined ? undefined : str(error['message'])) ?? 'upstream stream failed';
+        const error = asRecord(response?.['error']) ?? asRecord(payload['error']) ?? payload;
+        const code = str(error['code']);
+        const message = str(error['message']) ?? 'upstream stream failed';
         yield this.makeFrame('error', ctx, {
           error: {
             code: 'upstream_error',
+            origin: 'upstream',
             message,
             ...(code === undefined ? {} : { provider_code: code }),
             http_status: 502,

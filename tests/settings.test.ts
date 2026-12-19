@@ -42,7 +42,7 @@ async function makeStore(): Promise<DefaultEncryptedRecordStore> {
   return new DefaultEncryptedRecordStore(keystore.unlocked(), new InMemoryRawRecordStore(), clock);
 }
 
-/** 网关组 8 项的 key（与 config/settings.ts 的 RUNTIME_SETTINGS 对齐）。 */
+/** 网关组的 key（与 config/settings.ts 的 RUNTIME_SETTINGS 对齐）。 */
 const KEYS = [
   'global_timeout_ms',
   'ttfb_timeout_ms',
@@ -52,6 +52,14 @@ const KEYS = [
   'loss_policy',
   'model_sync_interval_ms',
   'plugin_timeout_ms',
+  'models_extended_metadata',
+  'cross_modality_bridge',
+  'save_full_messages',
+  'gateway_stealth_enabled',
+  'gateway_stealth_header',
+  'gateway_stealth_key',
+  'client_disconnect_mode',
+  'client_disconnect_grace_ms',
 ];
 
 /** Agent 组 13 项的 key（docs/design/95-agent-chat.md §6.2）。 */
@@ -160,7 +168,7 @@ afterAll(async () => {
 });
 
 describe('设置：白名单制，且白名单外的 key 改不了', () => {
-  it('GET /admin/api/settings 返回网关组 8 项 + Agent 组 13 项，顺序与规格表一致', async () => {
+  it('GET /admin/api/settings 返回网关组和 Agent 组，顺序与规格表一致', async () => {
     const res = await adminApi(harness, 'GET', '/admin/api/settings');
     const items = res.body['items'] as Array<Record<string, unknown>>;
     expect(items.map((i) => i['id'])).toEqual([...KEYS, ...AGENT_KEYS]);

@@ -17,6 +17,7 @@ export class SqliteUsageStore implements UsageSink {
   private readonly ownsDb: boolean;
   private summaryCache: UsageRecord[] | null = null;
   private revision = 0;
+  private dataVersion: number | undefined;
 
   constructor(dbOrPath: string | DatabaseSync) {
     if (typeof dbOrPath === 'string') {
@@ -79,10 +80,22 @@ export class SqliteUsageStore implements UsageSink {
   }
 
   getRevision(): number {
+    this.invalidateExternalWrites();
     return this.revision;
   }
 
+  /** 蓝绿切换排水期间另一连接仍会提交。data_version 不随本连接写入变化。 */
+  private invalidateExternalWrites(): void {
+    const version = Number(this.db.prepare('PRAGMA data_version').get()?.['data_version']);
+    if (this.dataVersion !== undefined && version !== this.dataVersion) {
+      this.summaryCache = null;
+      this.revision++;
+    }
+    this.dataVersion = version;
+  }
+
   private ensureSummaryCache(): UsageRecord[] {
+    this.invalidateExternalWrites();
     if (this.summaryCache !== null) return this.summaryCache;
     // 用 SQLite 内置 json_remove 在 C 层剥离大体积 full_message，避免把数百 MB 对话正文拖进 V8
     const rows = this.db

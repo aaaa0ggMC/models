@@ -62,6 +62,8 @@ const ALLOWED_HEADERS = new Set([
   'x-agentgateway-format',
   'x-ag-plugins',
   'traceparent',
+  'x-session-id',
+  'x-opencode-session',
   'user-agent',
 ]);
 
@@ -79,6 +81,8 @@ export function sanitizeHeaders(raw: IncomingMessage['headers']): Record<string,
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(raw)) {
     if (!ALLOWED_HEADERS.has(k.toLowerCase())) continue;
+    if ((k.toLowerCase() === 'x-session-id' || k.toLowerCase() === 'x-opencode-session') &&
+        (typeof v !== 'string' || !/^[\w.:-]{1,128}$/.test(v))) continue;
     if (typeof v === 'string') out[k.toLowerCase()] = v;
     else if (Array.isArray(v)) out[k.toLowerCase()] = v.join(', ');
   }
@@ -277,6 +281,19 @@ class NodeResponseSink implements ClientSink {
   write(chunk: string | Buffer): void {
     if (!this._started) this.start(200, {});
     this.res.write(chunk);
+  }
+
+  drain(): Promise<void> | undefined {
+    if (this.closed || !this.res.writableNeedDrain) return undefined;
+    return new Promise(resolve => {
+      const done = () => {
+        this.res.off('drain', done);
+        this.res.off('close', done);
+        resolve();
+      };
+      this.res.once('drain', done);
+      this.res.once('close', done);
+    });
   }
 
   writeFrame(frame: unknown): void {
@@ -595,6 +612,7 @@ async function handleRequest(
     const refreshRaw = url.searchParams.get('refresh');
     const refresh = refreshRaw === '1' || refreshRaw === 'true';
     const result = await subscriptionQuota.getQuota({
+      allowedProviders: authScope?.allowed_providers,
       ...(providerParam === undefined ? {} : { provider: providerParam }),
       ...(modelParam === undefined ? {} : { model: modelParam }),
       refresh,

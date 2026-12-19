@@ -450,7 +450,7 @@ describe('pii-secret-guard', () => {
     const host = new DefaultPluginHost(makeServices());
     host.register(createPiiSecretGuardPlugin(), { mode: 'block' });
     const req = makeChatReq({
-      messages: [textMessage('user', 'Contact me at 13812345678')],
+      messages: [textMessage('user', 'Contact me at 13812345678')], // privacy-scan: ignore — PII 拦截测试用顺序数字样例
     });
     const out = await host.runOnRequest(req, makeCtx());
     expect(out).toMatchObject({ short_circuit: true, http_status: 400 });
@@ -458,6 +458,21 @@ describe('pii-secret-guard', () => {
 });
 
 describe('loop-budget-guard', () => {
+  it('区分不同上下文的 Continue，持续被拒不延长冷却', async () => {
+    let now = 0;
+    const host = new DefaultPluginHost({ ...makeServices(), clock: { now: () => now } });
+    host.register(createLoopBudgetGuardPlugin(), { max_identical_requests: 1, loop_window_sec: 60 });
+    const send = (task: string) => host.runOnRequest(makeChatReq({
+      messages: [textMessage('user', task), textMessage('user', 'Continue')],
+    }), makeCtx());
+    expect(await send('one')).not.toHaveProperty('short_circuit');
+    expect(await send('two')).not.toHaveProperty('short_circuit');
+    now = 59_000;
+    expect(await send('one')).toMatchObject({ http_status: 429 });
+    now = 60_001;
+    expect(await send('one')).not.toHaveProperty('short_circuit');
+  });
+
   it('blocks runaway identical requests and enforces daily token budget via SqlitePluginKV', async () => {
     const kv = new SqlitePluginKV(':memory:');
     const host = new DefaultPluginHost(makeServices(kv));

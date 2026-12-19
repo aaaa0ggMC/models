@@ -180,6 +180,11 @@ export interface CoverageReport {
  */
 export const BILLING_COVERAGE: readonly BillingCoverage[] = [
   {
+    access_path: 'gemini.generateContent',
+    as_api_table: 'metering/models-dev-pricing.ts',
+    note: '组合定价服务按 gemini → google 查询离线 models.dev 价表；无价模型保留 pending_price。',
+  },
+  {
     access_path: 'deepseek.openai-chat',
     official_balance: 'providers/deepseek/balance.ts',
     as_api_table: 'providers/deepseek/pricing.ts',

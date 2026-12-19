@@ -346,6 +346,7 @@ export class EnvCredentialResolver implements CredentialResolver {
   );
   private readonly autoRegisterEnv: boolean;
   private readonly refreshLocks = new Map<string, Promise<string>>();
+  private readonly refreshedEnv = new Map<string, { original: string; current: string }>();
   private onSecretRefreshed?: (credentialId: string, newSecret: string) => Promise<void> | void;
 
   setOnSecretRefreshed(cb: (credentialId: string, newSecret: string) => Promise<void> | void): void {
@@ -436,6 +437,7 @@ export class EnvCredentialResolver implements CredentialResolver {
   }
 
   unregisterCredential(id: string): void {
+    this.refreshedEnv.delete(id);
     this.encryptedSecrets.delete(id);
     this.storedCredentialIds.delete(id);
     for (const [ap, list] of this.credentials.entries()) {
@@ -538,7 +540,7 @@ export class EnvCredentialResolver implements CredentialResolver {
     let oauthPayload = parseOAuthSecret(secret);
     if (oauthPayload !== undefined) {
       if (Date.now() >= oauthPayload.expires_at - 5 * 60_000 && oauthPayload.refresh_token !== '') {
-        activeSecret = await this.refreshOAuthWithLock(cred.id, oauthPayload);
+        activeSecret = await this.refreshOAuthWithLock(cred, oauthPayload);
         oauthPayload = parseOAuthSecret(activeSecret) ?? oauthPayload;
       }
       activeSecret = oauthPayload.access_token;
@@ -599,7 +601,7 @@ export class EnvCredentialResolver implements CredentialResolver {
     const payload = parseOAuthSecret(secret);
     if (payload === undefined || payload.refresh_token === '') return false;
     try {
-      await this.refreshOAuthWithLock(cred.id, payload);
+      await this.refreshOAuthWithLock(cred, payload);
       return true;
     } catch {
       return false;
@@ -607,19 +609,37 @@ export class EnvCredentialResolver implements CredentialResolver {
   }
 
   private async refreshOAuthWithLock(
-    credId: string,
+    cred: UpstreamCredential,
     payload: OAuthSecretPayload,
   ): Promise<string> {
+    const credId = cred.id;
     const existing = this.refreshLocks.get(credId);
     if (existing !== undefined) return existing;
     const promise = (async () => {
+      const original = cred.storage.location === 'env' ? this.env[cred.storage.ref] : undefined;
       const refreshed = await refreshOAuthToken(payload);
       const serialized = serializeOAuthSecret(refreshed);
+      if (original !== undefined) {
+        // env 引用只缓存刷新结果，不能把 secret 写回管理面的 env_ref 记录。
+        this.refreshedEnv.set(credId, { original, current: serialized });
+        return serialized;
+      }
+      if (cred.storage.location !== 'vault') return serialized;
+      const current = this.encryptedSecrets.get(credId);
+      if (current === undefined || parseOAuthSecret(current)?.refresh_token !== payload.refresh_token) {
+        throw new Error('OAuth 刷新期间凭据已变更');
+      }
       this.encryptedSecrets.set(credId, serialized);
-      try {
-        await this.onSecretRefreshed?.(credId, serialized);
-      } catch {
-        // 落盘回调失败不阻塞当次请求（内存已更新）
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        if (this.encryptedSecrets.get(credId) !== serialized) break;
+        try {
+          await this.onSecretRefreshed?.(credId, serialized);
+          break;
+        } catch {
+          // 不回滚已轮换的令牌，也不把异常中的密钥材料写到日志。
+          process.emitWarning(`OAuth 刷新结果持久化失败 (${attempt}/3): ${credId}`, 'OAuthPersistenceWarning');
+          if (attempt < 3) await new Promise(resolve => setTimeout(resolve, 100 * attempt));
+        }
       }
       return serialized;
     })();
@@ -656,7 +676,11 @@ export class EnvCredentialResolver implements CredentialResolver {
 
   private async readSecret(cred: UpstreamCredential): Promise<string | undefined> {
     if (cred.storage.location === 'env') {
-      return this.env[cred.storage.ref];
+      const original = this.env[cred.storage.ref];
+      const cached = this.refreshedEnv.get(cred.id);
+      if (cached?.original === original && cached !== undefined) return cached.current;
+      this.refreshedEnv.delete(cred.id);
+      return original;
     }
     if (cred.storage.location === 'vault') {
       return this.encryptedSecrets.get(cred.id);

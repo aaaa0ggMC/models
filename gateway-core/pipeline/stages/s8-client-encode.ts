@@ -50,9 +50,9 @@ export class S8ClientEncode implements Stage {
                 // 客户端断开：立刻停止读上游（25 §6 第 3 条止损）
                 break;
               }
-              const text = chunk.toString('utf8');
-              deps.sink.write(text);
-              sniffer?.push(text);
+              deps.sink.write(chunk);
+              await deps.sink.drain?.();
+              sniffer?.push(chunk.toString('utf8'));
             }
           } catch (err) {
             if (ctx.abort_signal?.aborted || deps.sink.closed) {
@@ -62,6 +62,9 @@ export class S8ClientEncode implements Stage {
                 ctx.request_id,
                 { http_status: 499, retryable: false },
               );
+            }
+            if (err instanceof Error && err.name === 'TimeoutError') {
+              throw createCanonicalError('upstream_timeout', '上游流超过整体时限', ctx.request_id);
             }
             const message = err instanceof Error ? err.message : String(err);
             throw createCanonicalError('upstream_error', `上游流读取中断: ${message}`, ctx.request_id, {
@@ -101,6 +104,7 @@ export class S8ClientEncode implements Stage {
         for await (const wire of clientAdaptor.encodeStream(toFrames(), ctx)) {
           if (deps.sink.closed) break;
           deps.sink.write(serializeWireEvent(wire));
+          await deps.sink.drain?.();
         }
         ctx.recordStage(this.id, deps.clock.now() - started, `slow:events=${count}`);
         deps.metrics.increment('pipeline.stage', 1, { stage: this.id, mode: 'slow' });
@@ -117,6 +121,7 @@ export class S8ClientEncode implements Stage {
       for await (const wire of clientAdaptor.encodeStream(toBatchFrames(), ctx)) {
         if (deps.sink.closed) break;
         deps.sink.write(serializeWireEvent(wire));
+        await deps.sink.drain?.();
       }
       ctx.recordStage(this.id, deps.clock.now() - started, `slow:events=${events.length}`);
       deps.metrics.increment('pipeline.stage', 1, { stage: this.id, mode: 'slow' });

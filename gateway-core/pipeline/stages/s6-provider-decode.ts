@@ -70,6 +70,7 @@ export class S6ProviderDecode implements Stage {
             );
           }
           const response = providerAdaptor.decodeResponse(parsed, ctx);
+          checkResponseStatus(response, state);
           state.response = response;
           state.usage = response.usage;
           state.finish_reason = response.finish_reason as State['finish_reason'];
@@ -101,15 +102,9 @@ export class S6ProviderDecode implements Stage {
 
       // 慢路径实时流式：不在此阶段阻塞等待整条流结束，而是挂载增量 SSE 解码生成器，
       // 由 S7 逐帧跑插件、S8 逐帧编码并立即 flush 到客户端，彻底消除缓冲导致的首字延迟与假高 TPS。
-      const rawChunks: string[] = [];
-      state.upstream_chunks = rawChunks;
-      const recordedEvents: CanonicalStreamEvent[] = [];
-      state.stream_events = recordedEvents;
-
       const sseBlocks = readSseBlocksIncremental(
         upstream.chunks,
         () => deps.sink.closed,
-        rawChunks,
         ctx.request_id,
         () => ctx.abort_signal?.aborted === true,
       );
@@ -117,7 +112,7 @@ export class S6ProviderDecode implements Stage {
       async function* decodeLive(): AsyncGenerator<CanonicalStreamEvent> {
         for await (const frame of providerAdaptor!.decodeStream(sseBlocks, ctx)) {
           const ev = frameToEvent(frame);
-          recordedEvents.push(ev);
+          if (ev === undefined) continue;
           if (ev.type === 'usage') {
             state.usage = ev.usage;
           } else if (ev.type === 'finish') {
@@ -139,22 +134,16 @@ export class S6ProviderDecode implements Stage {
     // 非流式
     // 若客户端要求非流式，但 provider 强制上游走流式（如 ChatGPT Codex），则消费上游 SSE 并聚合成非流式响应。
     if (!ctx.fast_path && upstream.chunks !== undefined) {
-      const rawChunks: string[] = [];
-      state.upstream_chunks = rawChunks;
       const sseBlocks = readSseBlocksIncremental(
         upstream.chunks,
         () => deps.sink.closed,
-        rawChunks,
         ctx.request_id,
         () => ctx.abort_signal?.aborted === true,
       );
       const events: CanonicalStreamEvent[] = [];
       for await (const frame of providerAdaptor.decodeStream(sseBlocks, ctx)) {
         const ev = frameToEvent(frame);
-        if (ev.type === 'error') {
-          throw ev.error;
-        }
-        events.push(ev);
+        if (ev !== undefined) events.push(ev);
       }
       const response = aggregateStreamEventsToResponse(
         events,
@@ -180,10 +169,6 @@ export class S6ProviderDecode implements Stage {
       const trimmedBody = bodyText.trimStart();
       if (trimmedBody.startsWith('event:') || trimmedBody.startsWith('data:')) {
         const events = await collectEvents(providerAdaptor, bodyText, ctx);
-        const errEv = events.find((e) => e.type === 'error');
-        if (errEv !== undefined && errEv.type === 'error') {
-          throw errEv.error;
-        }
         const response = aggregateStreamEventsToResponse(
           events,
           ctx.request_id,
@@ -229,6 +214,7 @@ export class S6ProviderDecode implements Stage {
       );
     }
     const response = providerAdaptor.decodeResponse(parsed, ctx);
+    checkResponseStatus(response, state);
     state.response = response;
     state.usage = response.usage;
     state.finish_reason = response.finish_reason as State['finish_reason'];
@@ -239,6 +225,16 @@ export class S6ProviderDecode implements Stage {
 }
 
 type State = PipelineState;
+
+function checkResponseStatus(response: CanonicalResponseEnvelope, state: State): void {
+  if (state.ctx.provider_format !== 'openai.responses') return;
+  const incompleteTool = response.raw.finish_reason_provider === 'incomplete' &&
+    asChatResponsePayload(response)?.message.parts.some(p => p.type === 'tool_use');
+  if (response.finish_reason !== 'error' && !incompleteTool) return;
+  state.usage = response.usage;
+  throw createCanonicalError('upstream_error', incompleteTool ? 'Responses 工具调用未完成' : 'Responses 上游返回失败',
+    state.ctx.request_id, { origin: 'upstream', http_status: 502, retryable: false });
+}
 
 function snifferOptionsFor(providerFormat: string, deps: PipelineDeps): UsageSnifferOptions {
   const flavor: UsageSnifferOptions['flavor'] =
@@ -258,19 +254,22 @@ function snifferOptionsFor(providerFormat: string, deps: PipelineDeps): UsageSni
 async function* readSseBlocksIncremental(
   chunks: AsyncIterable<Buffer> | undefined,
   isClosed: () => boolean,
-  rawChunks: string[],
   requestId: string,
   isClientAborted: () => boolean,
 ): AsyncGenerator<string> {
   if (chunks === undefined) return;
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
+  let pendingCR = false;
   try {
     for await (const chunk of chunks) {
-      if (isClosed()) break;
-      const decoded = decoder.decode(chunk, { stream: true });
-      rawChunks.push(decoded);
-      buffer += decoded.replace(/\r\n/g, '\n');
+      if (isClosed()) throw new Error('client closed');
+      let decoded = decoder.decode(chunk, { stream: true });
+      if (decoded === '') continue;
+      // CR 已在前一块转成 LF，下一块开头的 LF 不能再算一次换行。
+      if (pendingCR && decoded.startsWith('\n')) decoded = decoded.slice(1);
+      pendingCR = decoded.endsWith('\r');
+      buffer += decoded.replace(/\r\n?/g, '\n');
       for (;;) {
         const boundaryIdx = buffer.indexOf('\n\n');
         if (boundaryIdx === -1) break;
@@ -288,6 +287,9 @@ async function* readSseBlocksIncremental(
         retryable: false,
       });
     }
+    if (err instanceof Error && err.name === 'TimeoutError') {
+      throw createCanonicalError('upstream_timeout', err.message === 'idle' ? '上游流空闲超时' : '上游流超过整体时限', requestId);
+    }
     const message = err instanceof Error ? err.message : String(err);
     throw createCanonicalError('upstream_error', `上游流读取中断: ${message}`, requestId, {
       http_status: 502,
@@ -295,11 +297,7 @@ async function* readSseBlocksIncremental(
       origin: 'upstream',
     });
   }
-  const tail = decoder.decode();
-  if (tail !== '') {
-    rawChunks.push(tail);
-    buffer += tail.replace(/\r\n/g, '\n');
-  }
+  buffer += decoder.decode();
   for (const block of buffer.split(/\n\n/)) {
     if (block.trim() !== '') {
       yield block;
@@ -533,7 +531,7 @@ async function collectEvents(
   sseText: string,
   ctx: State['ctx'],
 ): Promise<CanonicalStreamEvent[]> {
-  const frames: unknown[] = [];
+  const events: CanonicalStreamEvent[] = [];
   async function* upstream() {
     // 按 SSE 事件边界切（兼容 \r\n\r\n 与 \n\n），让 codec 看到"一个事件一个元素"
     for (const block of sseText.replace(/\r\n/g, '\n').split(/\n\n/)) {
@@ -542,10 +540,10 @@ async function collectEvents(
     }
   }
   for await (const frame of adaptor.decodeStream(upstream(), ctx)) {
-    frames.push(frame);
+    const ev = frameToEvent(frame);
+    if (ev !== undefined) events.push(ev);
   }
-  // decodeStream 产的是 StreamFrame；这里转成 CanonicalStreamEvent 供 S7 消费
-  return frames.map(frameToEvent);
+  return events;
 }
 
 /**
@@ -556,7 +554,7 @@ async function collectEvents(
  * 丢掉它客户端侧就只剩悬空的参数增量（Anthropic 的 content_block_start 带 id/name）。
  * 帧与事件不总是 1:1（一个 `end` 帧可能同时携带 finish 与 usage），因此返回单个事件。
  */
-function frameToEvent(frame: unknown): CanonicalStreamEvent {
+function frameToEvent(frame: unknown): CanonicalStreamEvent | undefined {
   const f = frame as { event: string; data: Record<string, unknown> };
   switch (f.event) {
     case 'start':
@@ -596,7 +594,8 @@ function frameToEvent(frame: unknown): CanonicalStreamEvent {
           ? { type: 'part.begin', index: note.index, part: note.part }
           : { type: 'part.end', index: note.index, part: note.part };
       }
-      return { type: 'part.delta', index: 0, delta: { type: 'text', text: '' } };
+      // 无正文的元数据不能合成为索引 0 的文本，否则会覆盖该位置的工具调用。
+      return undefined;
     }
     case 'end':
       return {
@@ -610,14 +609,11 @@ function frameToEvent(frame: unknown): CanonicalStreamEvent {
         usage: (f.data['usage'] as CanonicalUsage) ?? emptyUsage('provider'),
       };
     case 'error':
-      return {
-        type: 'error',
-        error:
-          (f.data['error'] as CanonicalError) ??
-          createCanonicalError('internal_error', 'unknown stream error', ''),
-      };
+      // 交给 runner 统一发送协议错误、更新 trace 和失败计量。
+      throw (f.data['error'] as CanonicalError) ??
+        createCanonicalError('upstream_error', 'unknown stream error', '');
     default:
-      return { type: 'part.delta', index: 0, delta: { type: 'text', text: '' } };
+      return undefined;
   }
 }
 

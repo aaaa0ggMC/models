@@ -1133,6 +1133,7 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
   const permissiveDataPlane = config.permissiveEnabled ?? mode === 'test';
   const keyUsageAggregator = createKeyUsageAggregator({
     usageReader: options.usageSource ?? { list: () => usageSink?.records ?? [] },
+    pending: () => emitter.pendingRecords(),
   });
   const creditEndpoints = createCreditEndpoint({
     ...(virtualKeyStore === undefined ? {} : { virtualKeys: virtualKeyStore }),
@@ -1243,30 +1244,10 @@ export function createGateway(options: GatewayOptions = {}): Gateway {
       usageReader: {
         list: (fromTs, toTs) => {
           if (options.usageSource !== undefined) {
-            return options.usageSource.list(fromTs, toTs).map((r) => ({
-              request_id: r.request_id,
-              ts: r.ts,
-              provider: r.provider,
-              usage: r.usage,
-              cost: {
-                cash: r.cost.cash,
-                ...(r.cost.currency === undefined ? {} : { currency: r.cost.currency }),
-              },
-            }));
+            return options.usageSource.list(fromTs, toTs);
           }
           if (usageSink !== undefined) {
-            return usageSink.records
-              .filter((r) => r.ts >= fromTs && r.ts < toTs)
-              .map((r) => ({
-                request_id: r.request_id,
-                ts: r.ts,
-                provider: r.provider,
-                usage: r.usage,
-                cost: {
-                  cash: r.cost.cash,
-                  ...(r.cost.currency === undefined ? {} : { currency: r.cost.currency }),
-                },
-              }));
+            return usageSink.records.filter((r) => r.ts >= fromTs && r.ts < toTs);
           }
           return [];
         },

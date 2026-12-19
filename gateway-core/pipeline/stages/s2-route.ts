@@ -139,6 +139,11 @@ export class S2Route implements Stage {
       ctx.state['fast_path_disabled_reason'] = 'provider_profile_mutation';
     }
 
+    // Responses 依赖终事件判定成功、失败与工具调用，不能只嗅探 usage。
+    if (eligible && effectiveRoute.provider_format === 'openai.responses') {
+      eligible = false;
+      ctx.state['fast_path_disabled_reason'] = 'responses_terminal_validation';
+    }
     ctx.fast_path = eligible;
     if (!eligible) {
       const reason =
@@ -146,7 +151,7 @@ export class S2Route implements Stage {
         (ctx.client_format !== effectiveRoute.provider_format
           ? `客户端格式 ${ctx.client_format} ≠ 上游格式 ${effectiveRoute.provider_format}`
           : '路由未标记 fast_path_eligible');
-      ctx.state['fast_path_disabled_reason'] = reason;
+      ctx.state['fast_path_disabled_reason'] ??= reason;
     }
 
     // 记录实际走过的转换链（20 §S4）

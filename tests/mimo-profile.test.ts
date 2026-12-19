@@ -312,7 +312,7 @@ describe('MiMo · 组合根默认装配', () => {
         .list()
         .map((p) => p.id)
         .sort(),
-    ).toEqual(['deepseek', 'mimo']);
+    ).toEqual(['deepseek', 'mimo', 'openai-codex', 'openrouter', 'xai']);
     expect(profiles.forAccessPath('mimo.openai-chat')?.id).toBe('mimo');
 
     const table = defaultRouteTable();

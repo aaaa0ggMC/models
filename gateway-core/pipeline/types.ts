@@ -219,7 +219,6 @@ export interface PipelineState {
   /** S5 */
   upstream?: UpstreamResponse;
   upstream_status?: number;
-  upstream_chunks?: string[];
 
   /** S6 */
   response?: CanonicalResponseEnvelope;
@@ -261,6 +260,15 @@ export interface PipelineState {
 
   /** S10 */
   usage?: CanonicalUsage;
+  /** 每个已完成工具回合的计量输入；独立于 S9 的客户端最终响应。 */
+  turn_usages?: Array<{
+    provider: string;
+    model: string;
+    access_path: string;
+    credential_id?: string;
+    usage: CanonicalUsage;
+    estimateText?: string;
+  }>;
   trace: RequestTrace;
 
   /** 全链路累积的诊断 */

@@ -12,10 +12,10 @@ const record = {
   finish_reason: 'stop', fast_path: false, trace_id: 'trace',
   usage: { units: { tokens: { input_tokens: 80, output_tokens: 10, total_tokens: 90,
     cache_read_tokens: 60, cache_write_tokens: 5, reasoning_tokens: 2 } } },
-  usage_raw: { secret: 'private-marker' },
+  usage_raw: { secret: 'private-marker' }, // privacy-scan: ignore — fixed redaction test marker
   cost: { status: 'priced', cash: { total: 0 }, as_api: { total: 2, input: 1, extra: 'private-marker' } },
   price_snapshot: { currency: 'CNY', rates: { input_cache_hit: 0.1, 'private-marker': 1 }, price_table_version: 'v1' },
-  warnings: ['retry: Authorization: private-marker', 'x-api-key: private-marker'], error_code: 'upstream_timeout',
+  warnings: ['retry: Authorization: private-marker', 'x-api-key: private-marker'], error_code: 'upstream_timeout', // privacy-scan: ignore — fixed redaction test markers
   full_message: { request: { headers: { authorization: 'private-marker' }, messages: [{ role: 'user', content: 'private-marker' }] },
     response: { content: 'private-marker' } },
 } as unknown as UsageRecord;

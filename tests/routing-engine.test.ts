@@ -862,6 +862,7 @@ describe('5. 管理面 HTTP API（CRUD / 模拟器 / 遥测读取与刷新）', 
         status: 200,
         body: JSON.stringify({ data: { total_credits: 50, total_usage: 12.25 } }),
       },
+      { status: 200, body: JSON.stringify({ data: {} }) }, // OpenRouter /key
       // 第二轮刷新：openai-codex 返回 401，opencode-go 返回 401（无权限），xai 返回 200（18%），openrouter 200
       { status: 401, body: JSON.stringify({ error: 'unauthorized' }) },
       { status: 401, body: JSON.stringify({ error: 'forbidden' }) },
@@ -873,6 +874,7 @@ describe('5. 管理面 HTTP API（CRUD / 模拟器 / 遥测读取与刷新）', 
         }),
       },
       { status: 200, body: JSON.stringify({ data: { total_credits: 50, total_usage: 12.25 } }) },
+      { status: 200, body: JSON.stringify({ data: {} }) },
     ]);
 
     const clock = { now: () => FIXED_NOW };
@@ -884,51 +886,18 @@ describe('5. 管理面 HTTP API（CRUD / 模拟器 / 遥测读取与刷新）', 
       clock,
     );
 
-    const resolver = new EnvCredentialResolver(undefined, undefined, {});
-    resolver.registerCredential(
-      {
-        id: 'env:codex',
-        provider: 'openai-codex',
-        access_path: 'openai-codex.openai-responses',
-        priority: 1,
-        enabled: true,
-        storage: { location: 'env', var_name: 'CODEX_TOKEN' },
-      },
-      'oauth-fake-codex-not-real', // privacy-scan: ignore —— 测试假凭据
-    );
-    resolver.registerCredential(
-      {
-        id: 'env:opencode',
-        provider: 'opencode-go',
-        access_path: 'opencode-go.openai-chat',
-        priority: 1,
-        enabled: true,
-        storage: { location: 'env', var_name: 'OPENCODE_API_KEY' },
-      },
-      'sk-fake-opencode-not-real', // privacy-scan: ignore —— 测试假凭据
-    );
-    resolver.registerCredential(
-      {
-        id: 'env:xai',
-        provider: 'xai',
-        access_path: 'xai.openai-responses',
-        priority: 1,
-        enabled: true,
-        storage: { location: 'env', var_name: 'XAI_TOKEN' },
-      },
-      'oauth-fake-xai-not-real', // privacy-scan: ignore —— 测试假凭据
-    );
-    resolver.registerCredential(
-      {
-        id: 'env:openrouter',
-        provider: 'openrouter',
-        access_path: 'openrouter.openai-chat',
-        priority: 1,
-        enabled: true,
-        storage: { location: 'env', var_name: 'OPENROUTER_API_KEY' },
-      },
-      'sk-fake-openrouter-not-real', // privacy-scan: ignore —— 测试假凭据
-    );
+    const env: Record<string, string> = {};
+    const resolver = new EnvCredentialResolver(undefined, undefined, env);
+    for (const access_path of ['openai-codex.openai-responses', 'opencode-go.openai-chat',
+      'xai.openai-responses', 'openrouter.openai-chat']) {
+      const name = access_path.split('.')[0]!;
+      env[name] = `fake-${name}-not-real`;
+      resolver.registerCredential({
+        id: `env:${name}`, name, model_namespace: name, type: 'api_key', access_path,
+        priority: 1, enabled: true, health: { status: 'unknown', last_checked: 0 },
+        storage: { location: 'env', ref: name, encrypted: false },
+      });
+    }
 
     const gw = createGateway({
       mode: 'test',
@@ -940,6 +909,10 @@ describe('5. 管理面 HTTP API（CRUD / 模拟器 / 遥测读取与刷新）', 
 
     try {
       const r1 = await gw.admin!.adminService.refreshRoutingTelemetry();
+      expect(transport.requests.map(r => r.path)).toEqual([
+        '/backend-api/wham/usage', '/zen/go/v1/usage', '/v1/billing?format=credits',
+        '/api/v1/credits', '/api/v1/key',
+      ]);
       expect(r1.snapshots['openai-codex']?.balance_supported).toBe(true);
       expect(r1.snapshots['openai-codex']?.plan_type).toBe('plus');
       expect(r1.snapshots['openai-codex']?.balance).toBe(15.5);
@@ -1166,6 +1139,35 @@ describe('5. 管理面 HTTP API（CRUD / 模拟器 / 遥测读取与刷新）', 
     expect(blockedEval.ok).toBe(true);
     expect(blockedEval.candidates).toHaveLength(1);
     expect(blockedEval.candidates[0]?.model).toBe('mimo-v2.6-pro');
+  });
+
+  it('订阅百分比耗尽时启用备用分支，窗口重置后恢复', () => {
+    let now = FIXED_NOW;
+    const hub = new DefaultRoutingTelemetryHub({ clock: { now: () => now } });
+    const graph: RouteGraph = {
+      id: 'quota', label: '订阅分流', enabled: true, entry_node_id: 'entry',
+      nodes: [
+        { id: 'entry', kind: 'entry', label: '入口', position: { x: 0, y: 0 } },
+        { id: 'sub', kind: 'provider_target', label: '订阅', position: { x: 1, y: 0 },
+          target: { provider: 'openai-codex', access_path: 'openai-codex.openai-responses', model: 'test' },
+          extension_ports: ['quota_exceeded'] },
+        { id: 'alt', kind: 'provider_target', label: '备用', position: { x: 2, y: 0 },
+          target: { provider: 'deepseek', access_path: 'deepseek.openai-chat', model: 'deepseek-flash' } },
+      ],
+      edges: [
+        { id: 'start', from: 'entry', from_port: 'next', to: 'sub', priority: 0 },
+        { id: 'alt-edge', from: 'sub', from_port: 'quota_exceeded', to: 'alt', priority: 0 },
+      ],
+    };
+    const resolve = () => evaluateRouteGraph(graph, {
+      model: 'quota', modality: 'chat', stream: false, client_format: 'openai.chat', telemetryHub: hub,
+    }).candidates.map(c => c.provider);
+    expect(resolve()).toEqual(['openai-codex']);
+    hub.updateSubscriptionQuota('openai-codex', { quota_status: 'ok',
+      weekly: { used_percent: 100, reset_after_seconds: 1 } });
+    expect(resolve()).toEqual(['deepseek', 'openai-codex']);
+    now += 1000;
+    expect(resolve()).toEqual(['openai-codex']);
   });
 
   it('extension_ports：Provider 扩展端口 low_balance 触发时沿分支路由', () => {

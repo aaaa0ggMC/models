@@ -128,6 +128,7 @@ describe('计费覆盖审计（60 §4.3 双轨强制）', () => {
       'deepseek.openai-chat',
       'deepseek.tools.asr',
       'deepseek.tools.tts',
+      'gemini.generateContent',
       'mimo.openai-chat',
       'mimo.tools.asr',
       'mimo.tools.tts',

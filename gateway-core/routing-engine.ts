@@ -812,11 +812,11 @@ export function evaluateRouteGraph(
     ),
   );
 
-  const telemetrySnapshots: Record<string, ProviderTelemetrySnapshot> = {};
+  const telemetrySnapshots: Record<string, ProviderTelemetrySnapshot> =
+    input.telemetryHub?.allSnapshots(providersInGraph, input.simulation?.telemetry_overrides) ?? {};
   for (const providerId of providersInGraph) {
     const override = input.simulation?.telemetry_overrides?.[providerId];
-    telemetrySnapshots[providerId] =
-      input.telemetryHub?.snapshotFor(providerId, override) ?? {
+    telemetrySnapshots[providerId] ??= {
         provider: providerId,
         available: true,
         consecutive_failures: 0,
@@ -863,6 +863,7 @@ export function evaluateRouteGraph(
   const visited = new Set<string>();
   const seenCandidateKey = new Set<string>();
   const candidates: Attempt[] = [];
+  const exhaustedNodes = new Set<string>();
   let steps = 0;
 
   while (queue.length > 0 && steps < 64) {
@@ -1111,11 +1112,16 @@ export function evaluateRouteGraph(
           if (spec?.telemetry_field === undefined || spec.operator === undefined || spec.default_threshold === undefined) {
             continue;
           }
-          const actual = readTelemetryField(snap, spec.telemetry_field);
+          const exhausted = port === 'quota_exceeded' && snap.quota_status === 'ok' &&
+            Object.values(snap.windows ?? {}).some(win => (win.used_percent ?? 0) >= 100);
+          const actual = exhausted ? 0 : readTelemetryField(snap, spec.telemetry_field);
           if (actual === undefined) continue;
           const matched = compareThreshold(actual, spec.operator, spec.default_threshold);
           if (matched) {
             activeExtPorts.add(port);
+            // 明确接线的订阅分流先试备用；探测可能只覆盖一把凭据，保留原路作兜底。
+            // 短期限流头没有可靠的重置时间，单独出现时只扩展候选。
+            if (exhausted && outgoingEdges(node.id, port).length > 0) exhaustedNodes.add(node.id);
             trace.push({
               node_id: node.id,
               node_label: node.label,
@@ -1148,6 +1154,10 @@ export function evaluateRouteGraph(
       trace,
       error: `路由图 ${graph.id} 未产出任何可用候选目标`,
     };
+  }
+  if (exhaustedNodes.size > 0) {
+    const deferred = (a: Attempt) => Number(a.route_node_id !== undefined && exhaustedNodes.has(a.route_node_id));
+    candidates.sort((a, b) => deferred(a) - deferred(b));
   }
   return { ok: true, candidates, trace };
 }

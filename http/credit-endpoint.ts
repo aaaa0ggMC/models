@@ -3,6 +3,7 @@ import { toUsdAmount } from '../metering/pricing.js';
 import type { VirtualKeyStore } from '../storage/virtual-keys.js';
 
 export interface CreditUsageRecordLike {
+  request_id?: string;
   auth?: { key_id?: string };
   cost: { cash: { total: number }; as_api: { total: number }; currency?: string };
   price_snapshot?: { currency?: string } | null;
@@ -22,7 +23,8 @@ export interface KeyUsageAggregator {
 
 const zero = { used_micros: 0, used_cash_micros: 0, used_as_api_micros: 0, total_requests: 0 };
 
-export function createKeyUsageAggregator({ usageReader, cacheTtlMs = 0 }: {
+export function createKeyUsageAggregator({ usageReader, pending, cacheTtlMs = 0 }: {
+  pending?: () => Iterable<CreditUsageRecordLike>;
   usageReader: {
     list(fromTs: number, toTs: number): ReadonlyArray<CreditUsageRecordLike>;
     getRevision?: () => number;
@@ -32,30 +34,43 @@ export function createKeyUsageAggregator({ usageReader, cacheTtlMs = 0 }: {
   let revision: number | undefined;
   let expiresAt = 0;
   let totals = new Map<string, KeyUsageTotals>();
+  // 只需记住刷新快照时恰好也在队列中的 ID（异步写已提交、Promise 尚未返回）。
+  let committed = new Set<string>();
+
+  function add(row: KeyUsageTotals, r: CreditUsageRecordLike): void {
+    const currency = r.cost.currency ?? r.price_snapshot?.currency ?? 'USD';
+    const cash = toUsdAmount(r.cost.cash.total, currency);
+    const asApi = toUsdAmount(r.cost.as_api.total, currency);
+    // 每笔单独取较大值，订阅请求即使现金支出为零也消耗预算。
+    row.used_micros += Math.round(Math.max(cash, asApi) * 1_000_000);
+    row.used_cash_micros += Math.round(cash * 1_000_000);
+    row.used_as_api_micros += Math.round(asApi * 1_000_000);
+    row.total_requests++;
+  }
 
   function getTotals(keyId: string): KeyUsageTotals {
     const current = usageReader.getRevision?.();
     if (current !== undefined ? current !== revision : cacheTtlMs <= 0 || Date.now() >= expiresAt) {
       const next = new Map<string, KeyUsageTotals>();
+      const queued = new Set(Array.from(pending?.() ?? [], r => r.request_id));
+      committed = new Set();
       for (const r of usageReader.list(0, Number.MAX_SAFE_INTEGER)) {
         const id = r.auth?.key_id;
         if (id === undefined) continue;
-        const currency = r.cost.currency ?? r.price_snapshot?.currency ?? 'USD';
-        const cash = toUsdAmount(r.cost.cash.total, currency);
-        const asApi = toUsdAmount(r.cost.as_api.total, currency);
+        if (r.request_id && queued.has(r.request_id)) committed.add(r.request_id);
         const row = next.get(id) ?? { ...zero };
-        // 每笔单独取较大值，订阅请求即使现金支出为零也消耗预算。
-        row.used_micros += Math.round(Math.max(cash, asApi) * 1_000_000);
-        row.used_cash_micros += Math.round(cash * 1_000_000);
-        row.used_as_api_micros += Math.round(asApi * 1_000_000);
-        row.total_requests++;
+        add(row, r);
         next.set(id, row);
       }
       totals = next;
       revision = current;
       expiresAt = Date.now() + cacheTtlMs;
     }
-    return { ...(totals.get(keyId) ?? zero) };
+    const result = { ...(totals.get(keyId) ?? zero) };
+    for (const r of pending?.() ?? []) {
+      if (r.auth?.key_id === keyId && !(r.request_id && committed.has(r.request_id))) add(result, r);
+    }
+    return result;
   }
   return { getTotals, getUsedMicros: (keyId) => getTotals(keyId).used_micros };
 }

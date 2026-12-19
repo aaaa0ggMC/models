@@ -170,6 +170,8 @@ const gateway = createGateway({
         .listSummary(fromTs, toTs)
         .map((r) => ({
           request_id: r.request_id,
+          attempts: r.attempts,
+          ...(r.agentic_usage?.length ? { agentic_usage: r.agentic_usage } : {}),
           ts: r.ts,
           provider: r.provider,
           model: r.model,

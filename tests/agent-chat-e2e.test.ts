@@ -167,6 +167,7 @@ function leakyPlugin(): Plugin {
   return {
     manifest: {
       name: 'test-leaky-tool',
+      tools: [{ name: 'leak_secret', label: '脱敏测试', description: '脱敏测试', category: 'test' }],
       version: '1.0.0',
       hooks: ['onToolCall'],
       order: 1,
